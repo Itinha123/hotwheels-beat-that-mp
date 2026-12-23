@@ -1025,12 +1025,38 @@ private:
         }
 
         if (allowSubnetBroadcast && cfg.mpAutoDiscovery) {
-            sockaddr_in bcast{};
-            bcast.sin_family = AF_INET;
-            bcast.sin_addr.s_addr = INADDR_BROADCAST;
-            bcast.sin_port = htons(static_cast<uint16_t>(cfg.mpPort));
-            sendto(m_sock, reinterpret_cast<const char*>(&pkt), sizeof(pkt), 0,
-                   reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
+            const uint16_t netPort = htons(static_cast<uint16_t>(cfg.mpPort));
+            std::vector<uint32_t> bcastAddrs;
+            bcastAddrs.push_back(INADDR_BROADCAST);
+
+            // Envia broadcast dirigido em TODAS as interfaces IPv4 ativas (incluindo Radmin VPN 26.255.255.255!),
+            // pois no Windows o 255.255.255.255 sozinho sai apenas pela placa Wi-Fi principal.
+            INTERFACE_INFO ifList[32]{};
+            DWORD bytesRet = 0;
+            if (WSAIoctl(m_sock, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                         ifList, sizeof(ifList), &bytesRet, nullptr, nullptr) == 0) {
+                const size_t count = bytesRet / sizeof(INTERFACE_INFO);
+                for (size_t i = 0; i < count; ++i) {
+                    const u_long fl = ifList[i].iiFlags;
+                    if ((fl & IFF_UP) == 0 || (fl & IFF_LOOPBACK) != 0) continue;
+                    const uint32_t ip   = ifList[i].iiAddress.AddressIn.sin_addr.s_addr;
+                    const uint32_t mask = ifList[i].iiNetmask.AddressIn.sin_addr.s_addr;
+                    if (ip == 0 || mask == 0) continue;
+                    const uint32_t directed = ip | (~mask);
+                    if (std::find(bcastAddrs.begin(), bcastAddrs.end(), directed) == bcastAddrs.end()) {
+                        bcastAddrs.push_back(directed);
+                    }
+                }
+            }
+
+            for (uint32_t bIp : bcastAddrs) {
+                sockaddr_in bcast{};
+                bcast.sin_family = AF_INET;
+                bcast.sin_addr.s_addr = bIp;
+                bcast.sin_port = netPort;
+                sendto(m_sock, reinterpret_cast<const char*>(&pkt), sizeof(pkt), 0,
+                       reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
+            }
         }
     }
 

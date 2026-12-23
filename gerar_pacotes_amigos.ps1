@@ -1,6 +1,7 @@
 param(
     [string]$HostIP = "",
     [int]$Port = 27888,
+    [switch]$NoAutoIP,
     [switch]$DeployLocal,
     [string]$GameBinDir = "C:\Users\ithan\Downloads\Hot.Wheels.Beat.That\Hot.Wheels.Beat.That\Hot Wheels\Bin"
 )
@@ -22,7 +23,7 @@ if (-not (Test-Path $LoaderDll)) {
 }
 
 # Tenta detectar automaticamente IP de Radmin VPN (26.x.x.x), Tailscale (100.x.x.x), ZeroTier ou LAN
-if ([string]::IsNullOrWhiteSpace($HostIP)) {
+if (-not $NoAutoIP -and [string]::IsNullOrWhiteSpace($HostIP)) {
     $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
         Select-Object -ExpandProperty IPAddress
@@ -57,6 +58,10 @@ function New-FriendPackage([int]$Slot, [string]$ZipName) {
 
     Copy-Item -Force $LoaderDll (Join-Path $stageDir "dinput8.dll")
     Copy-Item -Force $AsiPath   (Join-Path $scriptsDir "BeatThatMod.asi")
+    $fwScript = Join-Path $ProjectDir "liberar_firewall_mp.ps1"
+    if (Test-Path $fwScript) {
+        Copy-Item -Force $fwScript (Join-Path $stageDir "liberar_firewall_mp.ps1")
+    }
 
     $customIni = $iniContent -replace "(?m)^PlayerSlot\s*=.*$", ("PlayerSlot=" + $Slot)
     $customIni = $customIni -replace "(?m)^Port\s*=.*$", ("Port=" + $Port)
