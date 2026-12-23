@@ -4,7 +4,7 @@ param(
     [switch]$NoAutoIP,
     [bool]$IncludeRemaster = $true,
     [switch]$DeployLocal,
-    [string]$GameBinDir = "C:\Users\ithan\Downloads\Hot.Wheels.Beat.That\Hot.Wheels.Beat.That\Hot Wheels\Bin",
+    [string]$GameBinDir = "C:\Users\ithan\OneDrive\Jogos\Hot Wheels\Bin",
     [string]$UmodSourceRoot = "C:\Users\ithan\OneDrive\Jogos\uMod_v1_r44"
 )
 
@@ -156,6 +156,28 @@ COMO JOGAR ONLINE EM 3 PESSOAS:
 
 New-FriendPackage -Slot 2 -ZipName "Pacote_Amigo1_Jogador2.zip"
 New-FriendPackage -Slot 3 -ZipName "Pacote_Amigo2_Jogador3.zip"
+
+# Pacote ultraleve (~110 KB) para quem JA instalou o pacote completo e so quer atualizar o .asi (sem sobrescrever PlayerSlot no .ini!)
+$quickStage = Join-Path $DistDir "stage_quick"
+$quickScripts = Join-Path $quickStage "scripts"
+New-Item -ItemType Directory -Path $quickScripts -Force | Out-Null
+Copy-Item -Force $AsiPath (Join-Path $quickScripts "BeatThatMod.asi")
+$quickReadme = @"
+ATUALIZACAO RAPIDA - DESBLOQUEIO TOTAL (781 RODAS DE FOGO + TODOS OS CARROS E PISTAS)
+
+Para quem JA instalou o pacote completo anteriormente:
+1. Feche o jogo (HOT.exe).
+2. Extraia a pasta 'scripts' deste ZIP dentro da pasta 'Hot Wheels\Bin\' e confirme substituir o BeatThatMod.asi.
+   (Isso NAO altera o seu PlayerSlot=2 ou PlayerSlot=3 no BeatThatMod.ini!)
+3. Abra o jogo: todos os carros, pinturas, zonas e pistas ja estarao liberados com 781 Rodas de Fogo!
+"@
+Set-Content -Path (Join-Path $quickStage "LEIA-ME_ATUALIZACAO_781.txt") -Value $quickReadme -Encoding UTF8
+$quickZip = Join-Path $DistDir "Atualizacao_Rapida_Desbloqueio_781.zip"
+if (Test-Path $quickZip) { Remove-Item -Force $quickZip }
+[System.IO.Compression.ZipFile]::CreateFromDirectory($quickStage, $quickZip)
+Remove-Item -Recurse -Force $quickStage
+$qKb = [Math]::Round((Get-Item $quickZip).Length / 1KB, 1)
+Write-Host "[OK] Atualizacao rapida gerada: $quickZip ($qKb KB)" -ForegroundColor Cyan
 
 if ($DeployLocal -and (Test-Path $GameBinDir)) {
     $hotProc = Get-Process -Name "HOT" -ErrorAction SilentlyContinue

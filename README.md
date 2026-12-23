@@ -7,17 +7,23 @@ Pacote completo para **Hot Wheels: Beat That! (PC, 2007)** que entrega a experi�
 - **Nova Mecânica & Atributos Máximos:** **Super Pulo** vertical com `Espaço` durante o Nitro + modo **MaxStats** (`F10` liga/desliga ao vivo).
 - **Nova IA dos Bots (`v1.7`):** bots seguem o melhor traçado, quebram paredes dos atalhos sem hesitar, disputam posição roda-a-roda e **não freiam na frente para esperar**.
 - **Multiplayer Online 3 Jogadores (`BeatThatNet UDP 60 Hz`):** física real `PhysX 2.4`, descoberta automática na sala do **Radmin VPN** (sem precisar digitar IP!), alinhamento automático de largada (`P0`, `G1`, `G2`), sincronização dos 3 bots restantes (`G3..G5`) e **Largada Sincronizada (`F5`)**.
+- **Desbloqueio Total Automático (781 Rodas de Fogo):** libera **todos os carros, todas as pinturas, todas as zonas e todas as pistas/arenas** automaticamente em qualquer perfil (inclusive contas novas dos amigos que nunca jogaram a campanha!).
 
 ---
 
-## Download Rápido para os Amigos (~61 MB — Tudo Incluso!)
+## Download Rápido para os Amigos
 
 > **Pré-requisito:** ter o jogo base *Hot Wheels: Beat That! (PC)* instalado no computador.
 
-Acesse a [**Release v2.0.0**](../../releases/tag/v2.0.0) e baixe **apenas o pacote do seu número de jogador**:
+Acesse a [**Release v2.0.0**](../../releases/tag/v2.0.0) e baixe:
 
+### Opção A — Instalação Completa do Zero (~61 MB, Tudo Incluso)
 - **Amigo 1 (`Jogador 2`):** [`Pacote_Amigo1_Jogador2.zip`](../../releases/download/v2.0.0/Pacote_Amigo1_Jogador2.zip)
 - **Amigo 2 (`Jogador 3`):** [`Pacote_Amigo2_Jogador3.zip`](../../releases/download/v2.0.0/Pacote_Amigo2_Jogador3.zip)
+
+### Opção B — Atualização Instantânea (~110 KB, só para quem já instalou antes!)
+Se você **já instalou** o pacote completo anteriormente e só quer ativar as **781 Rodas de Fogo + Todos os Carros e Pistas Desbloqueados** (sem mexer no seu `PlayerSlot`):
+- **Qualquer amigo (`Jogador 2` ou `Jogador 3`):** [`Atualizacao_Rapida_Desbloqueio_781.zip`](../../releases/download/v2.0.0/Atualizacao_Rapida_Desbloqueio_781.zip) *(extraia dentro de `Hot Wheels\Bin\` substituindo `scripts\BeatThatMod.asi` com o jogo fechado)*.
 
 ---
 

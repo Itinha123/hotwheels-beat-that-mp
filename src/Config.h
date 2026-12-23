@@ -74,6 +74,10 @@ struct ModConfig {
     int         mpSyncStartKey      = VK_F5; // 116 = F5 (Largada Sincronizada 3-2-1-JA!)
     int         mpHoldGateKey       = VK_F4; // 115 = F4 sem Alt (Segurar/Liberar espera na largada)
     float       mpSmoothingRate     = 22.0f; // Suavizacao exponencial dos carros remotos
+
+    // [Unlocks] (Desbloqueio automatico de todos os carros, pinturas, pistas e 781 Rodas de Fogo)
+    bool        unlockAllEnabled    = true;
+    int         unlockFlameWheels   = 781;
 };
 
 class ConfigManager {
@@ -171,6 +175,10 @@ public:
         c.mpHoldGateKey       = ReadInt("Multiplayer", "HoldGateKey", c.mpHoldGateKey);
         c.mpSmoothingRate     = ReadFloat("Multiplayer", "SmoothingRate", c.mpSmoothingRate);
 
+        c.unlockAllEnabled    = ReadBool("Unlocks", "UnlockAllCarsAndTracks", c.unlockAllEnabled);
+        c.unlockFlameWheels   = ReadInt("Unlocks", "FlameWheels", c.unlockFlameWheels);
+        if (c.unlockFlameWheels < 0) c.unlockFlameWheels = 781;
+
         m_config = c;
         return true;
     }
@@ -184,7 +192,8 @@ public:
             "  AirControl=%d (Pitch=%.2f Roll=%.2f MaxAngVel=%.2f)\n"
             "  AI=%d (ReduceRB=%d RBScale=%.2f AlwaysApex=%d)\n"
             "  MaxStats=%d (Accel=%.2f MaxSpd=%.2f Downforce=%.2f ToggleKey=%d)\n"
-            "  Multiplayer=%d (Slot=J%d Port=%d HostIP='%s' SyncBots=%d GridSwap=%d)\n",
+            "  Multiplayer=%d (Slot=J%d Port=%d HostIP='%s' SyncBots=%d GridSwap=%d)\n"
+            "  Unlocks=%d (AllCarsAndTracks=%d FlameWheels=%d)\n",
             m_iniPath.c_str(),
             c.physicsEnabled ? 1 : 0, c.gripMultiplier, c.accelMultiplier, c.topSpeedMultiplier, c.steeringMultiplier,
             c.jumpEnabled ? 1 : 0, c.maxJumps, c.jumpForce, c.sideJumpForce, c.superchargeCostFraction * 100.0f, c.blockWhenSuperchargeActive ? 1 : 0,
@@ -192,7 +201,8 @@ public:
             c.aiEnabled ? 1 : 0, c.reduceRubberBanding ? 1 : 0, c.rubberBandScale, c.alwaysEnsureOptimalApex ? 1 : 0,
             c.maxStatsEnabled ? 1 : 0, c.maxStatsAccel, c.maxStatsTopSpeed, c.maxStatsDownforce, c.maxStatsToggleKey,
             c.mpEnabled ? 1 : 0, c.mpPlayerSlot, c.mpPort, c.mpHostIP.c_str(),
-            c.mpSyncRemainingBots ? 1 : 0, c.mpAutoGridSwap ? 1 : 0
+            c.mpSyncRemainingBots ? 1 : 0, c.mpAutoGridSwap ? 1 : 0,
+            c.unlockAllEnabled ? 1 : 0, c.unlockAllEnabled ? 1 : 0, c.unlockFlameWheels
         );
     }
 

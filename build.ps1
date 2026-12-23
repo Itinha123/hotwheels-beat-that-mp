@@ -2,7 +2,7 @@ param(
     [switch]$Clean,
     [switch]$Deploy,
     [switch]$InstallLoader,
-    [string]$GameBinDir = "C:\Users\ithan\Downloads\Hot.Wheels.Beat.That\Hot.Wheels.Beat.That\Hot Wheels\Bin"
+    [string]$GameBinDir = "C:\Users\ithan\OneDrive\Jogos\Hot Wheels\Bin"
 )
 
 $ErrorActionPreference = "Stop"

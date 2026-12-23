@@ -34,6 +34,13 @@ namespace Addresses {
     inline uintptr_t ReadCatchupParams = 0x004C2690; // void __thiscall CatchupParams::ReadScript(void* this, void* parser)
     inline uintptr_t AIUpdate          = 0x0;        // Nao necessario; IA ajustada via ReadAIParams/ReadCatchupParams
 
+    // Desbloqueio Total (Carros, Pinturas, Zonas, Pistas, Arenas e 781 Rodas de Fogo)
+    inline uintptr_t MasterUnlockFlag     = 0x00953D70; // uint8_t (1 = libera todas as zonas, pistas, modos e carro supremo)
+    inline uintptr_t GetTotalFlameWheels  = 0x0045B390; // int __thiscall GetTotalFlameWheels(void* this, int arg) -> ret 4
+    inline uintptr_t FlameRewardIsLocked  = 0x004384F0; // bool __thiscall FlameReward::IsLocked(void* this) -> ret
+    inline uintptr_t IsProfileItemUnlocked= 0x00422B20; // int __cdecl IsProfileItemUnlocked(int itemId) -> ret
+    inline uintptr_t ItemDefIsLockedPatch = 0x00460460; // 8A 41 60 C3 (mov al,[ecx+60h]; ret) -> 32 C0 C3 90 (xor al,al; ret)
+
     // Globais
     inline uintptr_t GlobalDeltaTime   = 0x00960B14; // float dt
 

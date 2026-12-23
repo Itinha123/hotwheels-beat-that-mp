@@ -249,12 +249,72 @@ using HudBoostUpdateFn  = void(__thiscall*)(void* hudThis);
 using ReadAIParamsFn    = void(__thiscall*)(void* aiParamsThis, void* parser);
 using ReadCatchupFn     = void(__thiscall*)(void* catchupThis, void* parser);
 using AIUpdateFn        = void(__thiscall*)(void* aiThis, float dt);
+using GetFlamesFn       = int(__thiscall*)(void* progThis, int arg);
+using RewardIsLockedFn  = bool(__thiscall*)(void* rewardThis);
+using IsItemUnlockedFn  = int(__cdecl*)(int itemId);
 
-VehicleUpdateFn  g_origUpdatePhysics = nullptr;
-HudBoostUpdateFn g_origHudBoost      = nullptr;
-ReadAIParamsFn   g_origReadAIParams  = nullptr;
-ReadCatchupFn    g_origReadCatchup   = nullptr;
-AIUpdateFn       g_origAIUpdate      = nullptr;
+VehicleUpdateFn  g_origUpdatePhysics  = nullptr;
+HudBoostUpdateFn g_origHudBoost       = nullptr;
+ReadAIParamsFn   g_origReadAIParams   = nullptr;
+ReadCatchupFn    g_origReadCatchup    = nullptr;
+AIUpdateFn       g_origAIUpdate       = nullptr;
+GetFlamesFn      g_origGetFlames      = nullptr;
+RewardIsLockedFn g_origRewardIsLocked = nullptr;
+IsItemUnlockedFn g_origIsItemUnlocked = nullptr;
+bool             g_itemDefPatched     = false;
+
+void ApplyUnlockMemoryState(const ModConfig& cfg) {
+    // 1) Flag mestre global 0x00953D70 (libera zonas, pistas, modos de menu e carro supremo)
+    if (GameMemory::IsValidAddress(GameMemory::Addresses::MasterUnlockFlag)) {
+        __try {
+            *reinterpret_cast<uint8_t*>(GameMemory::Addresses::MasterUnlockFlag) = cfg.unlockAllEnabled ? 1 : 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    // 2) Patch seguro em RAM para ItemDefinition::IsLocked @ 0x00460460 (4 bytes: 8A 41 60 C3 <-> 32 C0 C3 90)
+    if (cfg.unlockAllEnabled != g_itemDefPatched
+        && GameMemory::IsValidAddress(GameMemory::Addresses::ItemDefIsLockedPatch)) {
+        auto* p = reinterpret_cast<uint8_t*>(GameMemory::Addresses::ItemDefIsLockedPatch);
+        DWORD oldProt = 0;
+        if (VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            if (cfg.unlockAllEnabled) {
+                if (p[0] == 0x8A && p[1] == 0x41 && p[2] == 0x60 && p[3] == 0xC3) {
+                    p[0] = 0x32; p[1] = 0xC0; p[2] = 0xC3; p[3] = 0x90; // xor al, al; ret; nop
+                    g_itemDefPatched = true;
+                }
+            } else if (g_itemDefPatched) {
+                p[0] = 0x8A; p[1] = 0x41; p[2] = 0x60; p[3] = 0xC3; // mov al, [ecx+60h]; ret
+                g_itemDefPatched = false;
+            }
+            DWORD dummy = 0;
+            VirtualProtect(p, 4, oldProt, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), p, 4);
+        }
+    }
+}
+
+int __fastcall Hooked_GetTotalFlameWheels(void* progThis, void* /*edx*/, int arg) {
+    const ModConfig& cfg = g_config.Get();
+    if (cfg.unlockAllEnabled) {
+        return cfg.unlockFlameWheels; // 781 Rodas de Fogo!
+    }
+    return g_origGetFlames ? g_origGetFlames(progThis, arg) : 0;
+}
+
+bool __fastcall Hooked_FlameRewardIsLocked(void* rewardThis, void* /*edx*/) {
+    if (g_config.Get().unlockAllEnabled) {
+        return false; // Nao bloqueado (100% liberado!)
+    }
+    return g_origRewardIsLocked ? g_origRewardIsLocked(rewardThis) : false;
+}
+
+int __cdecl Hooked_IsProfileItemUnlocked(int itemId) {
+    if (g_config.Get().unlockAllEnabled) {
+        return 1; // Item de torneio/evento secreto desbloqueado!
+    }
+    return g_origIsItemUnlocked ? g_origIsItemUnlocked(itemId) : 0;
+}
 
 void LogTelemetryLine(const char* line) {
     std::printf("%s\n", line);
@@ -559,7 +619,7 @@ void OpenDebugConsole() {
         FILE* fpErr = nullptr;
         freopen_s(&fpOut, "CONOUT$", "w", stdout);
         freopen_s(&fpErr, "CONOUT$", "w", stderr);
-        SetConsoleTitleA("BeatThatMod v2.0 (Win32-x86) - Multiplayer 3P + MaxStats + Jump + IA+");
+        SetConsoleTitleA("BeatThatMod v2.1 (Win32-x86) - Multiplayer 3P + 781 Flames Unlock + MaxStats");
     }
 }
 
@@ -638,6 +698,39 @@ void InstallHooksIfReady() {
         std::printf("[Hook] AIUpdate      = 0x0 -> ignorado com seguranca.\n");
     }
 
+    if (GameMemory::IsValidAddress(GameMemory::Addresses::GetTotalFlameWheels)) {
+        void* target = reinterpret_cast<void*>(GameMemory::Addresses::GetTotalFlameWheels);
+        if (MH_CreateHook(target, reinterpret_cast<void*>(&Hooked_GetTotalFlameWheels),
+                          reinterpret_cast<void**>(&g_origGetFlames)) == MH_OK
+            && MH_EnableHook(target) == MH_OK) {
+            std::printf("[Hook] GetTotalFlameWheels (0x%08X) ATIVO (781 Rodas de Fogo)!\n",
+                        static_cast<unsigned int>(GameMemory::Addresses::GetTotalFlameWheels));
+            ++activeHooks;
+        }
+    }
+
+    if (GameMemory::IsValidAddress(GameMemory::Addresses::FlameRewardIsLocked)) {
+        void* target = reinterpret_cast<void*>(GameMemory::Addresses::FlameRewardIsLocked);
+        if (MH_CreateHook(target, reinterpret_cast<void*>(&Hooked_FlameRewardIsLocked),
+                          reinterpret_cast<void**>(&g_origRewardIsLocked)) == MH_OK
+            && MH_EnableHook(target) == MH_OK) {
+            std::printf("[Hook] FlameReward::IsLocked (0x%08X) ATIVO (todos os carros/pistas liberados)!\n",
+                        static_cast<unsigned int>(GameMemory::Addresses::FlameRewardIsLocked));
+            ++activeHooks;
+        }
+    }
+
+    if (GameMemory::IsValidAddress(GameMemory::Addresses::IsProfileItemUnlocked)) {
+        void* target = reinterpret_cast<void*>(GameMemory::Addresses::IsProfileItemUnlocked);
+        if (MH_CreateHook(target, reinterpret_cast<void*>(&Hooked_IsProfileItemUnlocked),
+                          reinterpret_cast<void**>(&g_origIsItemUnlocked)) == MH_OK
+            && MH_EnableHook(target) == MH_OK) {
+            std::printf("[Hook] IsProfileItemUnlocked (0x%08X) ATIVO (recompensas de torneio liberadas)!\n",
+                        static_cast<unsigned int>(GameMemory::Addresses::IsProfileItemUnlocked));
+            ++activeHooks;
+        }
+    }
+
     std::printf("[Status] %d hook(s) ativo(s). Log salvo automaticamente em BeatThatMod_telemetry.log.\n", activeHooks);
 }
 
@@ -665,25 +758,29 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
     }
 
     std::printf("============================================================\n");
-    std::printf("  BeatThatMod v2.0 (Win32-x86) - MULTIPLAYER 3 JOGADORES!\n");
-    std::printf("  F9=Reload .ini | F10=MaxStats | F5=Largada 3P | F4=Hold\n");
+    std::printf("  BeatThatMod v2.1 (Win32-x86) - MP 3P + 781 RODAS DE FOGO!\n");
+    std::printf("  TODOS OS CARROS E PISTAS LIBERADOS | F5=Largada 3P | F10=Max\n");
     std::printf("============================================================\n");
 
     g_config.PrintSummary();
     g_maxStatsActive.store(g_config.Get().maxStatsEnabled);
     GameMemory::ResolveAddresses();
     InstallHooksIfReady();
+    ApplyUnlockMemoryState(g_config.Get());
     g_multiplayer.StartOrReconfigure(g_config.Get());
 
     bool prevReloadDown = false;
     while (g_running.load()) {
         const ModConfig& cfg = g_config.Get();
+        ApplyUnlockMemoryState(cfg);
+
         const bool reloadDown = (cfg.reloadKey > 0) && ((GetAsyncKeyState(cfg.reloadKey) & 0x8000) != 0);
         if (reloadDown && !prevReloadDown) {
             std::printf("\n[Config] Recarregando BeatThatMod.ini...\n");
             g_config.Load();
             g_maxStatsActive.store(g_config.Get().maxStatsEnabled);
             g_config.PrintSummary();
+            ApplyUnlockMemoryState(g_config.Get());
             g_multiplayer.StartOrReconfigure(g_config.Get());
         }
         prevReloadDown = reloadDown;
