@@ -2,18 +2,22 @@ param(
     [string]$HostIP = "",
     [int]$Port = 27888,
     [switch]$NoAutoIP,
+    [bool]$IncludeRemaster = $true,
     [switch]$DeployLocal,
-    [string]$GameBinDir = "C:\Users\ithan\Downloads\Hot.Wheels.Beat.That\Hot.Wheels.Beat.That\Hot Wheels\Bin"
+    [string]$GameBinDir = "C:\Users\ithan\Downloads\Hot.Wheels.Beat.That\Hot.Wheels.Beat.That\Hot Wheels\Bin",
+    [string]$UmodSourceRoot = "C:\Users\ithan\OneDrive\Jogos\uMod_v1_r44"
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference    = "SilentlyContinue"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$AsiPath    = Join-Path $ProjectDir "build\Release\BeatThatMod.asi"
-$BaseIni    = Join-Path $ProjectDir "BeatThatMod.ini"
-$LoaderDll  = Join-Path $ProjectDir "tools\asi_loader\dinput8.dll"
-$DistDir    = Join-Path $ProjectDir "dist"
+
+$ProjectDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$AsiPath      = Join-Path $ProjectDir "build\Release\BeatThatMod.asi"
+$BaseIni      = Join-Path $ProjectDir "BeatThatMod.ini"
+$LoaderDll    = Join-Path $ProjectDir "tools\asi_loader\dinput8.dll"
+$BundleTools  = Join-Path $ProjectDir "tools\friend_bundle"
+$DistDir      = Join-Path $ProjectDir "dist"
 
 if (-not (Test-Path $AsiPath)) {
     throw "BeatThatMod.asi nao encontrado em '$AsiPath'. Rode .\build.ps1 primeiro."
@@ -22,25 +26,24 @@ if (-not (Test-Path $LoaderDll)) {
     throw "Ultimate ASI Loader (dinput8.dll) nao encontrado em '$LoaderDll'."
 }
 
-# Tenta detectar automaticamente IP de Radmin VPN (26.x.x.x), Tailscale (100.x.x.x), ZeroTier ou LAN
 if (-not $NoAutoIP -and [string]::IsNullOrWhiteSpace($HostIP)) {
     $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
         Select-Object -ExpandProperty IPAddress
 
-    $radmin = $ips | Where-Object { $_ -like "26.*" } | Select-Object -First 1
+    $radmin    = $ips | Where-Object { $_ -like "26.*" }  | Select-Object -First 1
     $tailscale = $ips | Where-Object { $_ -like "100.*" } | Select-Object -First 1
-    $lan = $ips | Select-Object -First 1
+    $lan       = $ips | Select-Object -First 1
 
     if ($radmin) {
         $HostIP = $radmin
         Write-Host "[Rede] IP do Radmin VPN detectado automaticamente: $HostIP" -ForegroundColor Green
     } elseif ($tailscale) {
         $HostIP = $tailscale
-        Write-Host "[Rede] IP do Tailscale/CGNAT detectado automaticamente: $HostIP" -ForegroundColor Green
+        Write-Host "[Rede] IP do Tailscale detectado automaticamente: $HostIP" -ForegroundColor Green
     } elseif ($lan) {
         $HostIP = $lan
-        Write-Host "[Rede] IP local detectado: $HostIP (se usar Radmin VPN depois, rode com -HostIP SEU_IP_RADMIN)" -ForegroundColor Yellow
+        Write-Host "[Rede] IP local detectado: $HostIP" -ForegroundColor Yellow
     }
 }
 
@@ -56,8 +59,10 @@ function New-FriendPackage([int]$Slot, [string]$ZipName) {
     $scriptsDir = Join-Path $stageDir "scripts"
     New-Item -ItemType Directory -Path $scriptsDir -Force | Out-Null
 
+    # 1. Multiplayer 3P + Mecanica de Salto com Nitro + IA dos Bots v1.7 + MaxStats
     Copy-Item -Force $LoaderDll (Join-Path $stageDir "dinput8.dll")
     Copy-Item -Force $AsiPath   (Join-Path $scriptsDir "BeatThatMod.asi")
+
     $fwScript = Join-Path $ProjectDir "liberar_firewall_mp.ps1"
     if (Test-Path $fwScript) {
         Copy-Item -Force $fwScript (Join-Path $stageDir "liberar_firewall_mp.ps1")
@@ -68,31 +73,76 @@ function New-FriendPackage([int]$Slot, [string]$ZipName) {
     $customIni = $customIni -replace "(?m)^HostIP\s*=.*$", ("HostIP=" + $HostIP)
     Set-Content -Path (Join-Path $scriptsDir "BeatThatMod.ini") -Value $customIni -Encoding UTF8
 
+    # 2. Graficos Remaster HD (ReShade calibrado + uMod + 221 texturas IA) + Patcher 1080p/20 Musicas
+    if ($IncludeRemaster) {
+        foreach ($binFile in @("d3d9.dll", "d3d9_umod.dll", "d3dx9_43.dll", "ReShade.ini", "ReShadePreset.ini")) {
+            $srcFile = Join-Path $GameBinDir $binFile
+            if (-not (Test-Path -LiteralPath $srcFile)) {
+                throw "Arquivo Remaster ausente em '$GameBinDir': $binFile"
+            }
+            Copy-Item -LiteralPath $srcFile -Destination (Join-Path $stageDir $binFile) -Force
+        }
+
+        $shadersSrc = Join-Path $GameBinDir "reshade-shaders"
+        if (-not (Test-Path -LiteralPath $shadersSrc)) {
+            throw "Pasta reshade-shaders nao encontrada em '$shadersSrc'."
+        }
+        Copy-Item -LiteralPath $shadersSrc -Destination (Join-Path $stageDir "reshade-shaders") -Recurse -Force
+
+        $umodDestRoot = Join-Path $stageDir "remaster_umod"
+        New-Item -ItemType Directory -Path $umodDestRoot -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $UmodSourceRoot "HotWheels_HD.zip") -Destination (Join-Path $umodDestRoot "HotWheels_HD.zip") -Force
+        Copy-Item -LiteralPath (Join-Path $UmodSourceRoot "uMod") -Destination (Join-Path $umodDestRoot "uMod") -Recurse -Force
+
+        # Remove caminhos locais do PC do desenvolvedor de dentro do uMod empacotado!
+        Remove-Item -Force (Join-Path $umodDestRoot "uMod\uMod_SaveFiles.txt") -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force (Join-Path $umodDestRoot "uMod\templates") -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path (Join-Path $umodDestRoot "uMod\templates") -Force | Out-Null
+
+        # Scripts de instalacao e inicializacao 1-clique (sem exigir Python!)
+        Copy-Item -Force (Join-Path $BundleTools "instalar_remaster_amigo.ps1") (Join-Path $stageDir "instalar_remaster_amigo.ps1")
+        Copy-Item -Force (Join-Path $BundleTools "iniciar_remaster_mp.ps1")     (Join-Path $stageDir "iniciar_remaster_mp.ps1")
+
+        $installBat = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0instalar_remaster_amigo.ps1`"`r`npause`r`n"
+        $playBat    = "@echo off`r`nstart `"`" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"%~dp0iniciar_remaster_mp.ps1`"`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $stageDir "1_INSTALAR_TUDO.bat"), $installBat, [System.Text.Encoding]::ASCII)
+        [System.IO.File]::WriteAllText((Join-Path $stageDir "2_JOGAR_REMASTER_MP.bat"), $playBat, [System.Text.Encoding]::ASCII)
+    }
+
     $readme = @"
-====================================================================
-  HOT WHEELS: BEAT THAT! - MULTIPLAYER 3 JOGADORES (VOCE = JOGADOR $Slot)
-====================================================================
+========================================================================
+  HOT WHEELS: BEAT THAT! - PACOTE COMPLETO REMASTER HD + MULTIPLAYER 3P
+  (VOCE = JOGADOR $Slot)
+========================================================================
 
-1. Extraia o conteudo deste ZIP (dinput8.dll e a pasta scripts)
-   diretamente dentro da pasta Bin do seu jogo:
-   ...\Hot Wheels\Bin\
+O QUE VEM NESTE PACOTE:
+  - Texturas Remasterizadas com IA (221 texturas HD via uMod)
+  - ReShade 6.9 calibrado (Sombras 3D MXAO, SMAA, Deband, nitidez CAS)
+  - Resolucao Nativa Widescreen (1080p/4K) + Qualidade Grafica Maxima
+  - Correcao das 20 Musicas Exclusivas das Corridas
+  - Nova Mecanica: Super Pulo vertical com Espaco durante o Nitro
+  - Nova IA dos Bots: tracado ideal, quebra atalhos e nao freia na frente
+  - Modo Atributos Maximos (F10 liga/desliga ao vivo)
+  - Multiplayer Online 3 Jogadores em Telas Individuais (UDP 60 Hz)
 
-2. Entre na mesma sala do Radmin VPN (ou Tailscale) com os outros 2 amigos.
-   - Se o IP do Jogador 1 (Host) no Radmin VPN mudou, abra:
-     ...\Hot Wheels\Bin\scripts\BeatThatMod.ini
-     e coloque o IP dele em: HostIP=26.xxx.xxx.xxx
-     (Se estiverem na mesma sala do Radmin VPN, ele tambem conecta sozinho!)
+COMO INSTALAR (1 MINUTO):
+  1. Extraia TODO o conteudo deste ZIP diretamente dentro da pasta Bin
+     do seu jogo (a mesma pasta onde fica o arquivo HOT.exe):
+     ...\Hot Wheels\Bin\
 
-3. Abra o jogo normalmente (tela cheia individual!), escolha seu carro,
-   e entrem todos juntos na MESMA pista em Corrida Unica (1 Jogador).
+  2. De dois cliques em:
+     1_INSTALAR_TUDO.bat
+     (Ele configura resolucao 1080p, musicas, texturas HD, firewall e
+      cria o atalho 'Hot Wheels Beat That! (Remaster + Multiplayer)'
+      na sua Area de Trabalho!)
 
-4. Na linha de largada, o Jogador 1 (Host) pode apertar F4 para esperar
-   todos carregarem e F5 para disparar a LARGADA SINCRONIZADA (3-2-1-JA!).
-
-Atalhos extras no jogo:
-  Espaco (com Nitro ativo) = Super Pulo
-  F10                      = Atributos Maximos ON/OFF
-  F9                       = Recarrega BeatThatMod.ini sem fechar o jogo
+COMO JOGAR ONLINE EM 3 PESSOAS:
+  1. Abra o Radmin VPN e entre na mesma sala do Jogador 1 (Host).
+  2. Abra o jogo SEMPRE pelo atalho novo da Area de Trabalho
+     (ou clicando em 2_JOGAR_REMASTER_MP.bat) para carregar as texturas HD!
+  3. Va em 1 Jogador -> Corrida Unica e escolham a MESMA Zona e Pista.
+     (Na largada, o Jogador 1 usa F4 para segurar o grid e F5 para
+      disparar a Largada Sincronizada 3... 2... 1... JA!)
 "@
     Set-Content -Path (Join-Path $stageDir "LEIA-ME_JOGADOR_$Slot.txt") -Value $readme -Encoding UTF8
 
@@ -100,7 +150,8 @@ Atalhos extras no jogo:
     if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
     [System.IO.Compression.ZipFile]::CreateFromDirectory($stageDir, $zipPath)
     Remove-Item -Recurse -Force $stageDir
-    Write-Host "[OK] Pacote gerado: $zipPath (PlayerSlot=$Slot, HostIP='$HostIP')" -ForegroundColor Cyan
+    $mb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+    Write-Host "[OK] Pacote completo gerado: $zipPath ($mb MB, PlayerSlot=$Slot, HostIP='$HostIP')" -ForegroundColor Cyan
 }
 
 New-FriendPackage -Slot 2 -ZipName "Pacote_Amigo1_Jogador2.zip"
@@ -109,7 +160,7 @@ New-FriendPackage -Slot 3 -ZipName "Pacote_Amigo2_Jogador3.zip"
 if ($DeployLocal -and (Test-Path $GameBinDir)) {
     $hotProc = Get-Process -Name "HOT" -ErrorAction SilentlyContinue
     if ($hotProc) {
-        Write-Host "[Aviso] HOT.exe esta aberto! Feche o jogo e rode novamente com -DeployLocal para atualizar seu PC (Jogador 1)." -ForegroundColor Yellow
+        Write-Host "[Aviso] HOT.exe esta aberto! Feche o jogo para atualizar localmente." -ForegroundColor Yellow
     } else {
         $destScripts = Join-Path $GameBinDir "scripts"
         New-Item -ItemType Directory -Path $destScripts -Force | Out-Null
