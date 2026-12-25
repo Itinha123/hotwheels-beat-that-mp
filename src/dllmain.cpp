@@ -14,6 +14,7 @@
 #include "GameMemory.h"
 #include "Mechanics.h"
 #include "AIController.h"
+#include "NameplateOverlay.h"
 
 namespace {
 
@@ -28,8 +29,12 @@ std::atomic<DWORD>             g_lastLogTick{ 0 };
 std::atomic<unsigned int>      g_updateCallCount{ 0 };
 std::atomic<uintptr_t>         g_playerVehFallback{ 0 };
 std::atomic<uintptr_t>         g_playerActor{ 0 };
-std::atomic<bool>              g_maxStatsActive{ true };
+std::atomic<bool>              g_maxStatsActive{ false };
 bool                           g_prevMaxStatsKey = false;
+thread_local bool              g_applyingNetworkHit = false;
+std::atomic<double>            g_lastLocalOwnerEventSec{ 0.0 };
+std::atomic<double>            g_lastHitConfirmSec{ 0.0 };
+Nameplate::NameplateRenderer   g_nameplates;
 
 std::atomic<bool>              g_actorSearchDone{ false };
 // Regra v0.7: somente salto vertical (Espaco), somente com Supercharge ativo, uso livre e 3x mais alto.
@@ -67,9 +72,11 @@ void ApplyPlayerMaxStats(uintptr_t veh, float dt, const ModConfig& cfg) {
     if (!g_maxStatsActive.load()) return;
     if (dt <= 0.0f || dt > 0.25f) dt = 0.016667f;
 
-    float throttle = 0.0f;
+    // v4.0: exige acelerador REAL (W ou Seta para cima), nunca apenas veh+0x0844!
+    const bool throttleHeld = ((GetAsyncKeyState('W') & 0x8000) != 0)
+        || ((GetAsyncKeyState(VK_UP) & 0x8000) != 0);
+
     float rSpd = 0.0f;
-    GameMemory::SafeRead<float>(veh, GameMemory::VehicleOffsets::SpeedScalar, throttle);
     GameMemory::SafeRead<float>(veh, GameMemory::VehicleOffsets::RealSpeed, rSpd);
 
     uintptr_t phys = 0;
@@ -85,16 +92,27 @@ void ApplyPlayerMaxStats(uintptr_t veh, float dt, const ModConfig& cfg) {
         return;
     }
 
-    GameMemory::Vec3 fwd{}, up{ 0.0f, 1.0f, 0.0f };
+    GameMemory::Vec3 fwd{}, right{ 1.0f, 0.0f, 0.0f }, up{ 0.0f, 1.0f, 0.0f }, vel{};
     if (!GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::ForwardVec, fwd)) return;
+    GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::RightVec, right);
     GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::UpVec, up);
+    GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Velocity, vel);
     const float lenSq = fwd.x * fwd.x + fwd.y * fwd.y + fwd.z * fwd.z;
     if (lenSq < 0.25f || lenSq > 2.25f) return;
+
+    // Bloqueia boost durante drift/derrapagem lateral para impedir qualquer empurrao de lado
+    const float velLenSq = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
+    bool lowSlip = true;
+    if (velLenSq > 4.0f) {
+        const float invV = 1.0f / std::sqrt(velLenSq);
+        const float latDot = std::fabs(right.x * vel.x * invV + right.y * vel.y * invV + right.z * vel.z * invV);
+        lowSlip = (latDot < 0.20f);
+    }
 
     GameMemory::Vec3 impulse{};
     bool apply = false;
 
-    if (throttle > 0.1f && rSpd < cfg.maxStatsTopSpeed) {
+    if (throttleHeld && lowSlip && rSpd < cfg.maxStatsTopSpeed) {
         const float boost = cfg.maxStatsAccel * dt;
         impulse.x += fwd.x * boost;
         impulse.y += fwd.y * boost;
@@ -102,11 +120,10 @@ void ApplyPlayerMaxStats(uintptr_t veh, float dt, const ModConfig& cfg) {
         apply = true;
     }
 
-    if (rSpd > 15.0f && cfg.maxStatsDownforce > 0.01f) {
+    // Downforce puro em -Y do mundo somente quando o carro estiver nivelado (up.y > 0.92)
+    if (rSpd > 15.0f && cfg.maxStatsDownforce > 0.01f && up.y > 0.92f) {
         const float down = cfg.maxStatsDownforce * dt;
-        impulse.x -= up.x * down;
-        impulse.y -= up.y * down;
-        impulse.z -= up.z * down;
+        impulse.y -= down;
         apply = true;
     }
 
@@ -251,24 +268,42 @@ Multiplayer::MultiplayerManager g_multiplayer;
 // Assinatura REAL confirmada em HOT.exe (0x00458580):
 // void __thiscall Vehicle::UpdateSubsystems(Vehicle* this)
 // (termina com `ret`, usando g_deltaTime global em 0x00960B14)
-using VehicleUpdateFn   = void(__thiscall*)(void* vehicleThis);
-using HudBoostUpdateFn  = void(__thiscall*)(void* hudThis);
-using ReadAIParamsFn    = void(__thiscall*)(void* aiParamsThis, void* parser);
-using ReadCatchupFn     = void(__thiscall*)(void* catchupThis, void* parser);
-using AIUpdateFn        = void(__thiscall*)(void* aiThis, float dt);
-using GetFlamesFn       = int(__thiscall*)(void* progThis, int arg);
-using RewardIsLockedFn  = bool(__thiscall*)(void* rewardThis);
-using IsItemUnlockedFn  = int(__cdecl*)(int itemId);
+using VehicleUpdateFn       = void(__thiscall*)(void* vehicleThis);
+using SyncPhysicsWheelsFn   = uint8_t(__thiscall*)(void* vehicleThis);
+using HudBoostUpdateFn      = void(__thiscall*)(void* hudThis);
+using ReadAIParamsFn        = void(__thiscall*)(void* aiParamsThis, void* parser);
+using ReadCatchupFn         = void(__thiscall*)(void* catchupThis, void* parser);
+using AIUpdateFn            = void(__thiscall*)(void* aiThis, float dt);
+using SetupTourRacersFn     = void(__thiscall*)(void* self, uintptr_t lineupStruct);
+using SetupSingleRacersFn   = void(__thiscall*)(void* self, uintptr_t lineupStruct, uintptr_t outPairs, int skin1Based);
+using SetSelectedCarIdFn    = void(__thiscall*)(void* self, int fieldIdx, int carDefId, int playerIdx);
+using UpdateRaceTimerFn     = int(__thiscall*)(void* raceState);
+using ApplyWeaponHitFn      = void(__thiscall*)(void* victimVeh, const void* hitParams);
+using EventSetObjectFn      = void(__thiscall*)(void* evt, const char* key, void* obj, int flag);
+using PlayerHitConfirmFn    = void(__thiscall*)(void* mgr, int soundOrHudId, int arg);
+using RendererPreEndSceneFn = void(__thiscall*)(void* renderer, int arg);
+using GetFlamesFn           = int(__thiscall*)(void* progThis, int arg);
+using RewardIsLockedFn      = bool(__thiscall*)(void* rewardThis);
+using IsItemUnlockedFn      = int(__cdecl*)(int itemId);
 
-VehicleUpdateFn  g_origUpdatePhysics  = nullptr;
-HudBoostUpdateFn g_origHudBoost       = nullptr;
-ReadAIParamsFn   g_origReadAIParams   = nullptr;
-ReadCatchupFn    g_origReadCatchup    = nullptr;
-AIUpdateFn       g_origAIUpdate       = nullptr;
-GetFlamesFn      g_origGetFlames      = nullptr;
-RewardIsLockedFn g_origRewardIsLocked = nullptr;
-IsItemUnlockedFn g_origIsItemUnlocked = nullptr;
-bool             g_itemDefPatched     = false;
+VehicleUpdateFn       g_origUpdatePhysics       = nullptr;
+SyncPhysicsWheelsFn   g_origSyncPhysicsWheels   = nullptr;
+HudBoostUpdateFn      g_origHudBoost            = nullptr;
+ReadAIParamsFn        g_origReadAIParams        = nullptr;
+ReadCatchupFn         g_origReadCatchup         = nullptr;
+AIUpdateFn            g_origAIUpdate            = nullptr;
+SetupTourRacersFn     g_origSetupTourRacers     = nullptr;
+SetupSingleRacersFn   g_origSetupSingleRacers   = nullptr;
+SetSelectedCarIdFn    g_origSetSelectedCarId    = nullptr;
+UpdateRaceTimerFn     g_origUpdateRaceTimer     = nullptr;
+ApplyWeaponHitFn      g_origApplyWeaponHit      = nullptr;
+EventSetObjectFn      g_origEventSetObject      = nullptr;
+PlayerHitConfirmFn    g_origPlayerHitConfirm    = nullptr;
+RendererPreEndSceneFn g_origRendererPreEndScene = nullptr;
+GetFlamesFn           g_origGetFlames           = nullptr;
+RewardIsLockedFn      g_origRewardIsLocked      = nullptr;
+IsItemUnlockedFn      g_origIsItemUnlocked      = nullptr;
+bool                  g_itemDefPatched          = false;
 
 void ApplyUnlockMemoryState(const ModConfig& cfg) {
     // 1) Flag mestre global 0x00953D70 (libera zonas, pistas, modos de menu e carro supremo)
@@ -458,6 +493,115 @@ void ApplyAISpeedBoost(uintptr_t veh, uintptr_t playerVeh, float dt, const ModCo
     }
 }
 
+uint8_t __fastcall Hooked_SyncPhysicsAndWheels(void* vehicleThis, void* /*edx*/) {
+    float dt = 0.016667f;
+    GameMemory::SafeReadAbsolute<float>(GameMemory::Addresses::GlobalDeltaTime, dt);
+    const ModConfig& cfg = g_config.Get();
+    g_multiplayer.OnPreSyncVehicleAndWheels(reinterpret_cast<uintptr_t>(vehicleThis), dt, cfg);
+    return g_origSyncPhysicsWheels ? g_origSyncPhysicsWheels(vehicleThis) : 0;
+}
+
+void __fastcall Hooked_SetupTournamentRacers(void* self, void* /*edx*/, uintptr_t lineupStruct) {
+    g_multiplayer.ApplyFriendCarsToLineup(lineupStruct, 0, g_config.Get());
+    if (g_origSetupTourRacers) {
+        g_origSetupTourRacers(self, lineupStruct);
+    }
+}
+
+void __fastcall Hooked_SetupSingleRaceRacers(void* self, void* /*edx*/, uintptr_t lineupStruct, uintptr_t outPairs, int skin1Based) {
+    g_multiplayer.ApplyFriendCarsToLineup(lineupStruct, outPairs, g_config.Get());
+    if (g_origSetupSingleRacers) {
+        g_origSetupSingleRacers(self, lineupStruct, outPairs, skin1Based);
+    }
+}
+
+void __fastcall Hooked_SetSelectedCarId(void* self, void* /*edx*/, int fieldIdx, int carDefId, int playerIdx) {
+    if (g_origSetSelectedCarId) {
+        g_origSetSelectedCarId(self, fieldIdx, carDefId, playerIdx);
+    }
+    if (playerIdx == 0 && carDefId >= Multiplayer::kMinCarDefId && carDefId <= Multiplayer::kMaxCarDefId) {
+        g_multiplayer.UpdateLocalCarSelection(carDefId, Multiplayer::ReadSelectedSkin0Based());
+    }
+}
+
+int __fastcall Hooked_UpdateRaceTimer(void* raceState, void* /*edx*/) {
+    if (g_config.Get().mpEnabled && g_multiplayer.IsHoldingStartGrid()) {
+        Multiplayer::ResetNativeRaceTimer();
+        return 0;
+    }
+    return g_origUpdateRaceTimer ? g_origUpdateRaceTimer(raceState) : 0;
+}
+
+void __fastcall Hooked_EventSetObject(void* evt, void* /*edx*/, const char* key, void* obj, int flag) {
+    if (g_origEventSetObject) {
+        g_origEventSetObject(evt, key, obj, flag);
+    }
+    if (key && obj) {
+        __try {
+            if (key[0] == 'O' && std::strcmp(key, "Owner") == 0) {
+                const uintptr_t localVeh = g_playerVehFallback.load();
+                if (localVeh != 0 && reinterpret_cast<uintptr_t>(obj) == localVeh) {
+                    g_lastLocalOwnerEventSec.store(Multiplayer::NowSec());
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+
+void __fastcall Hooked_PlayerHitConfirm(void* mgr, void* /*edx*/, int soundOrHudId, int arg) {
+    g_lastHitConfirmSec.store(Multiplayer::NowSec());
+    if (g_origPlayerHitConfirm) {
+        g_origPlayerHitConfirm(mgr, soundOrHudId, arg);
+    }
+}
+
+void __fastcall Hooked_ApplyWeaponHit(void* victimVeh, void* /*edx*/, const void* hitParams) {
+    if (!g_applyingNetworkHit && hitParams != nullptr) {
+        const ModConfig& cfg = g_config.Get();
+        if (cfg.mpEnabled && cfg.mpSyncWeapons && !g_multiplayer.IsHoldingStartGrid()) {
+            const uintptr_t vAddr = reinterpret_cast<uintptr_t>(victimVeh);
+            const int targetSlot = g_multiplayer.GetRemoteSlotForVehicle(vAddr);
+            if (targetSlot >= 1 && targetSlot <= 3) {
+                const double now = Multiplayer::NowSec();
+                const bool localRecent = ((now - g_lastLocalOwnerEventSec.load()) < 0.75)
+                    || ((now - g_lastHitConfirmSec.load()) < 0.75);
+                if (localRecent) {
+                    uint8_t rawParams[52]{};
+                    bool copied = false;
+                    __try {
+                        std::memcpy(rawParams, hitParams, sizeof(rawParams));
+                        copied = true;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    }
+                    if (copied) {
+                        g_multiplayer.QueueOutgoingWeaponHit(targetSlot, rawParams);
+                    }
+                }
+            }
+        }
+    }
+    if (g_origApplyWeaponHit) {
+        g_origApplyWeaponHit(victimVeh, hitParams);
+    }
+}
+
+void __fastcall Hooked_RendererPreEndScene(void* renderer, void* /*edx*/, int arg) {
+    if (g_origRendererPreEndScene) {
+        g_origRendererPreEndScene(renderer, arg);
+    }
+    const ModConfig& cfg = g_config.Get();
+    if (!cfg.mpEnabled || !cfg.mpShowNameplates) return;
+
+    Nameplate::NameplateEntry entries[2]{};
+    GameMemory::Vec3 localPos{};
+    bool hasLocalPos = false;
+    g_multiplayer.GatherActiveNameplates(entries, localPos, hasLocalPos);
+    if (entries[0].valid || entries[1].valid) {
+        g_nameplates.Render(reinterpret_cast<uintptr_t>(renderer), entries, localPos, hasLocalPos);
+    }
+}
+
 void __fastcall Hooked_UpdatePhysics(void* vehicleThis, void* /*edx*/) {
     if (g_origUpdatePhysics) {
         g_origUpdatePhysics(vehicleThis);
@@ -474,6 +618,20 @@ void __fastcall Hooked_UpdatePhysics(void* vehicleThis, void* /*edx*/) {
 
     if (isPlayerVeh) {
         g_playerVehFallback.store(veh);
+
+        // Aplica impactos de armas/poderzinhos PvP recebidos da rede diretamente na main thread
+        if (cfg.mpEnabled && cfg.mpSyncWeapons && g_origApplyWeaponHit) {
+            Multiplayer::NetWeaponHitEvent hit{};
+            for (int n = 0; n < 4 && g_multiplayer.PopIncomingWeaponHit(hit); ++n) {
+                g_applyingNetworkHit = true;
+                __try {
+                    g_origApplyWeaponHit(vehicleThis, hit.rawParams);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+                g_applyingNetworkHit = false;
+            }
+        }
+
         if (IsLoggingActive()) {
             EmitTelemetrySnapshot(veh);
         }
@@ -481,7 +639,10 @@ void __fastcall Hooked_UpdatePhysics(void* vehicleThis, void* /*edx*/) {
         HandlePhysXJumpAndSideJump(veh, dt, cfg);
         ApplyPlayerMaxStats(veh, dt, cfg);
     } else if (!controlledByNetwork) {
-        ApplyAISpeedBoost(veh, g_playerVehFallback.load(), dt, cfg);
+        const int racerIdx = Multiplayer::FindRacerIndexForVehicle(veh);
+        if (racerIdx < 0 || racerIdx >= 3) {
+            ApplyAISpeedBoost(veh, g_playerVehFallback.load(), dt, cfg);
+        }
     }
 }
 
@@ -630,7 +791,7 @@ void OpenDebugConsole() {
         FILE* fpErr = nullptr;
         freopen_s(&fpOut, "CONOUT$", "w", stdout);
         freopen_s(&fpErr, "CONOUT$", "w", stderr);
-        SetConsoleTitleA("BeatThatMod v3.1 (Win32-x86) - Zero-Lag Async MP 3P + Auto-Sync Start + 781 Flames");
+        SetConsoleTitleA("BeatThatMod v4.0 (Win32-x86) - BeatThatNet v5 100Hz + Car/Name/Weapon Sync");
     }
 }
 
@@ -731,6 +892,54 @@ void InstallHooksIfReady() {
         }
     }
 
+    auto installOne = [&](uintptr_t addr, void* detour, void** orig, const char* label) {
+        if (!GameMemory::IsValidAddress(addr)) return;
+        void* target = reinterpret_cast<void*>(addr);
+        if (MH_CreateHook(target, detour, orig) == MH_OK && MH_EnableHook(target) == MH_OK) {
+            std::printf("[Hook] %s (0x%08X) ATIVO!\n", label, static_cast<unsigned int>(addr));
+            ++activeHooks;
+        } else {
+            std::printf("[Hook] FALHA ao instalar %s (0x%08X).\n", label, static_cast<unsigned int>(addr));
+        }
+    };
+
+    installOne(GameMemory::Addresses::SyncPhysicsAndWheels,
+               reinterpret_cast<void*>(&Hooked_SyncPhysicsAndWheels),
+               reinterpret_cast<void**>(&g_origSyncPhysicsWheels),
+               "SyncPhysicsAndWheels");
+    installOne(GameMemory::Addresses::SetupTournamentRacers,
+               reinterpret_cast<void*>(&Hooked_SetupTournamentRacers),
+               reinterpret_cast<void**>(&g_origSetupTourRacers),
+               "SetupTournamentRacers");
+    installOne(GameMemory::Addresses::SetupSingleRaceRacers,
+               reinterpret_cast<void*>(&Hooked_SetupSingleRaceRacers),
+               reinterpret_cast<void**>(&g_origSetupSingleRacers),
+               "SetupSingleRaceRacers");
+    installOne(GameMemory::Addresses::SetSelectedCarId,
+               reinterpret_cast<void*>(&Hooked_SetSelectedCarId),
+               reinterpret_cast<void**>(&g_origSetSelectedCarId),
+               "SetSelectedCarId");
+    installOne(GameMemory::Addresses::UpdateRaceTimer,
+               reinterpret_cast<void*>(&Hooked_UpdateRaceTimer),
+               reinterpret_cast<void**>(&g_origUpdateRaceTimer),
+               "UpdateRaceTimer");
+    installOne(GameMemory::Addresses::EventSetObject,
+               reinterpret_cast<void*>(&Hooked_EventSetObject),
+               reinterpret_cast<void**>(&g_origEventSetObject),
+               "EventSetObject");
+    installOne(GameMemory::Addresses::PlayerHitConfirm,
+               reinterpret_cast<void*>(&Hooked_PlayerHitConfirm),
+               reinterpret_cast<void**>(&g_origPlayerHitConfirm),
+               "PlayerHitConfirm");
+    installOne(GameMemory::Addresses::ApplyWeaponHit,
+               reinterpret_cast<void*>(&Hooked_ApplyWeaponHit),
+               reinterpret_cast<void**>(&g_origApplyWeaponHit),
+               "ApplyWeaponHit");
+    installOne(GameMemory::Addresses::RendererPreEndScene,
+               reinterpret_cast<void*>(&Hooked_RendererPreEndScene),
+               reinterpret_cast<void**>(&g_origRendererPreEndScene),
+               "RendererPreEndScene");
+
     if (GameMemory::IsValidAddress(GameMemory::Addresses::IsProfileItemUnlocked)) {
         void* target = reinterpret_cast<void*>(GameMemory::Addresses::IsProfileItemUnlocked);
         if (MH_CreateHook(target, reinterpret_cast<void*>(&Hooked_IsProfileItemUnlocked),
@@ -778,7 +987,7 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
         const std::string logPath = dllDir + "BeatThatMod_telemetry.log";
         g_telemetryFile = _fsopen(logPath.c_str(), "w", _SH_DENYNO);
         if (g_telemetryFile) {
-            std::fprintf(g_telemetryFile, "=== BeatThatMod v3.0 Telemetry Log ===\n");
+            std::fprintf(g_telemetryFile, "=== BeatThatMod v4.0 (BeatThatNet v5) Telemetry Log ===\n");
             std::fflush(g_telemetryFile);
         }
     }
@@ -786,8 +995,8 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
     if (g_config.Get().enableDebugConsole) {
         OpenDebugConsole();
         std::printf("============================================================\n");
-        std::printf("  BeatThatMod v3.1 (Win32-x86) - ZERO-LAG MP 3P + AUTO-START\n");
-        std::printf("  781 RODAS DE FOGO | LARGADA AUTOMATICA | F10=Max | TAB=Pular\n");
+        std::printf("  BeatThatMod v4.0 (Win32-x86) - BeatThatNet v5 100 Hz\n");
+        std::printf("  CARROS/PINTURAS FIXOS | NOMES RADMIN | RODAS | ARMAS PvP\n");
         std::printf("============================================================\n");
         g_config.PrintSummary();
     }
@@ -843,6 +1052,7 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
     }
 
     g_multiplayer.Shutdown();
+    g_nameplates.ReleaseFont();
     if (g_config.Get().writeDiagReport) {
         g_multiplayer.Diagnostics().FlushFinal();
         DrainDiagReports(g_config.Get());

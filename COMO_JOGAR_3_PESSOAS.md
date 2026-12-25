@@ -1,6 +1,6 @@
 # Como Jogar de 3 Pessoas (Cada Um na Sua Tela / Seu Próprio PC)
 
-O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem tela dividida para 3 pessoas. Com o **`BeatThatMod v3.1` (`BeatThatNet v4 Async 64 Hz`)**, cada um dos **3 jogadores** roda o jogo no **seu próprio computador em tela cheia individual (1080p)** a 60+ FPS lisos, com conexão e largada simultânea 100% automáticas e relatório automático de diagnóstico pós-corrida (`scripts\BeatThatMod_diag.txt`).
+O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem tela dividida para 3 pessoas. Com o **`BeatThatMod v4.0` (`BeatThatNet v5 Async 100 Hz`)**, cada um dos **3 jogadores** roda o jogo no **seu próprio computador em tela cheia individual (1080p)** a 60+ FPS lisos, com carros e pinturas fixos em toda corrida/torneio, nome do Radmin VPN acima dos carros, rodas alinhadas, armas PvP em tempo real, largada/cronômetro nativos sincronizados e relatório automático de diagnóstico pós-corrida (`scripts\BeatThatMod_diag.txt`).
 
 ---
 
@@ -17,7 +17,7 @@ O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem
 Com o seu Radmin VPN aberto, rode no PowerShell para embutir seu IP automaticamente nos pacotes dos amigos (e atualizar o seu jogo se o `HOT.exe` estiver fechado):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\BeatThatMod\gerar_pacotes_amigos.ps1" -DeployLocal
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\ithan\OneDrive\Jogos\BeatThatMod\gerar_pacotes_amigos.ps1" -DeployLocal
 ```
 *(Ou passe `-HostIP "26.XX.XX.XX"` se quiser fixar um IP específico.)*
 
@@ -48,6 +48,6 @@ Cada amigo só precisa **extrair o conteúdo do seu `.zip` dentro da pasta `Hot 
 Quer testar no seu PC antes de chamar os amigos? Com o jogo aberto em uma corrida, rode em outro terminal:
 
 ```powershell
-python ".\BeatThatMod\tools\test_mp_3p_sim.py" --bot-friends
+C:\Users\ithan\OneDrive\Jogos\.venv\Scripts\python.exe "C:\Users\ithan\OneDrive\Jogos\BeatThatMod\tools\test_mp_3p_sim.py" --bot-friends
 ```
 Ele conecta um **Jogador 2** e um **Jogador 3** virtuais via UDP (`127.0.0.1:27888`) correndo ao seu lado em tempo real.

@@ -37,6 +37,8 @@ add_library(BeatThatMod SHARED
     src/GameMemory.h
     src/Mechanics.h
     src/AIController.h
+    src/Diagnostics.h
+    src/NameplateOverlay.h
     src/Multiplayer.h
 )
 
@@ -68,6 +70,7 @@ target_link_libraries(BeatThatMod PRIVATE
     minhook
     user32
     kernel32
+    advapi32
     ws2_32
 )
 

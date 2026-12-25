@@ -54,14 +54,14 @@ struct ModConfig {
     float boostDecisionThreshold  = 0.65f;
     float weaponDecisionThreshold = 0.55f;
 
-    // [MaxStats]
-    bool  maxStatsEnabled   = true;
+    // [MaxStats] (v4.0: desativado por padrao para eliminar empurrao lateral em drifts/curvas)
+    bool  maxStatsEnabled   = false;
     int   maxStatsToggleKey = VK_F10;
     float maxStatsAccel     = 14.0f;
     float maxStatsTopSpeed  = 96.0f;
     float maxStatsDownforce = 6.0f;
 
-    // [Multiplayer] (3 Jogadores em 3 PCs / Telas Individuais via UDP Assincrono v3.0)
+    // [Multiplayer] (3 Jogadores em 3 PCs / Telas Individuais via UDP Assincrono v4.0 / BeatThatNet v5)
     bool        mpEnabled              = true;
     int         mpPlayerSlot           = 1;     // 1 = Host (Jogador 1), 2 = Jogador 2, 3 = Jogador 3
     int         mpPort                 = 27888; // Porta UDP padrao da sala
@@ -69,12 +69,16 @@ struct ModConfig {
     std::string mpHostIP               = "";    // IP Radmin/Tailscale do Jogador 1 (opcional no Radmin)
     std::string mpPeer1IP              = "";    // Opcional: IP direto extra
     std::string mpPeer2IP              = "";    // Opcional: IP direto extra
+    std::string mpPlayerName           = "";    // Vazio = usa automaticamente o nome (Alias) do Radmin VPN
+    bool        mpShowNameplates       = true;  // Exibe o nome dos amigos acima dos carros
+    bool        mpSyncWeapons          = true;  // Sincroniza acertos de armas/poderzinhos PvP em tempo real
+    bool        mpSyncCars             = true;  // Sincroniza carro e pintura escolhidos por cada jogador
     bool        mpAutoDiscovery        = true;  // Descoberta automatica continua (Menu + Corrida)
     bool        mpAutoSyncStart        = true;  // Largada simultanea 100% automatica quando todos carregam!
     float       mpAutoStartMaxWaitSec  = 15.0f; // Timeout de seguranca apos o GO (amigo ainda na intro)
-    float       mpLoadingMaxWaitSec    = 25.0f; // Quanto esperar um amigo que ainda esta CARREGANDO a pista
-    float       mpMenuGraceSec         = 10.0f; // Janela apos o GO esperando amigo clicar na pista no menu (Tab pula na hora)
-    bool        mpSyncRemainingBots    = false; // Desativado na v3.0 para zero stutter no PhysX
+    float       mpLoadingMaxWaitSec    = 30.0f; // Quanto esperar um amigo que ainda esta CARREGANDO a pista
+    float       mpMenuGraceSec         = 25.0f; // Janela apos o GO esperando amigo clicar na pista no menu (Tab pula na hora)
+    bool        mpSyncRemainingBots    = false; // Desativado para zero stutter no PhysX
     bool        mpAutoGridSwap         = true;  // Posiciona J1=P0, J2=G1, J3=G2 sem sobreposicao na largada
     bool        mpAudioAlerts          = true;  // Bipes curtos ao conectar amigo e no disparo simultaneo
     int         mpSyncStartKey         = VK_F5; // Opcional (Tab ou F5 pula espera se amigo estiver AFK)
@@ -160,7 +164,8 @@ public:
         c.boostDecisionThreshold  = ReadFloat("AI", "BoostDecisionThreshold", c.boostDecisionThreshold);
         c.weaponDecisionThreshold = ReadFloat("AI", "WeaponDecisionThreshold", c.weaponDecisionThreshold);
 
-        c.maxStatsEnabled   = ReadBool("MaxStats", "Enabled", c.maxStatsEnabled);
+        // EnableMaxStatsBoost substitui Enabled para desligar automaticamente o boost antigo nos .ini dos amigos
+        c.maxStatsEnabled   = ReadBool("MaxStats", "EnableMaxStatsBoost", c.maxStatsEnabled);
         c.maxStatsToggleKey = ReadInt("MaxStats", "ToggleKey", c.maxStatsToggleKey);
         c.maxStatsAccel     = ReadFloat("MaxStats", "ExtraAccel", c.maxStatsAccel);
         c.maxStatsTopSpeed  = ReadFloat("MaxStats", "MaxSpeed", c.maxStatsTopSpeed);
@@ -177,6 +182,10 @@ public:
         c.mpHostIP            = ReadString("Multiplayer", "HostIP", c.mpHostIP);
         c.mpPeer1IP           = ReadString("Multiplayer", "Peer1IP", c.mpPeer1IP);
         c.mpPeer2IP           = ReadString("Multiplayer", "Peer2IP", c.mpPeer2IP);
+        c.mpPlayerName        = ReadString("Multiplayer", "PlayerName", c.mpPlayerName);
+        c.mpShowNameplates    = ReadBool("Multiplayer", "ShowNameplates", c.mpShowNameplates);
+        c.mpSyncWeapons       = ReadBool("Multiplayer", "SyncWeapons", c.mpSyncWeapons);
+        c.mpSyncCars          = ReadBool("Multiplayer", "SyncCars", c.mpSyncCars);
         c.mpAutoDiscovery        = ReadBool("Multiplayer", "AutoDiscoveryBroadcast", c.mpAutoDiscovery);
         c.mpAutoSyncStart        = ReadBool("Multiplayer", "AutoSyncStart", c.mpAutoSyncStart);
         c.mpAutoStartMaxWaitSec  = ReadFloat("Multiplayer", "AutoStartMaxWaitSec", c.mpAutoStartMaxWaitSec);
@@ -206,7 +215,7 @@ public:
             "  AirControl=%d (Pitch=%.2f Roll=%.2f MaxAngVel=%.2f)\n"
             "  AI=%d (ReduceRB=%d RBScale=%.2f AlwaysApex=%d)\n"
             "  MaxStats=%d (Accel=%.2f MaxSpd=%.2f Downforce=%.2f ToggleKey=%d)\n"
-            "  Multiplayer=%d (Slot=J%d Port=%d HostIP='%s' AutoSyncStart=%d MaxWait=%.0fs GridSwap=%d)\n"
+            "  Multiplayer=%d (Slot=J%d Port=%d HostIP='%s' Name='%s' Plates=%d Wpn=%d Cars=%d AutoSyncStart=%d MaxWait=%.0fs GridSwap=%d)\n"
             "  Unlocks=%d (AllCarsAndTracks=%d FlameWheels=%d)\n",
             m_iniPath.c_str(),
             c.physicsEnabled ? 1 : 0, c.gripMultiplier, c.accelMultiplier, c.topSpeedMultiplier, c.steeringMultiplier,
@@ -214,7 +223,8 @@ public:
             c.airControlEnabled ? 1 : 0, c.pitchTorque, c.rollTorque, c.maxAngularVelocity,
             c.aiEnabled ? 1 : 0, c.reduceRubberBanding ? 1 : 0, c.rubberBandScale, c.alwaysEnsureOptimalApex ? 1 : 0,
             c.maxStatsEnabled ? 1 : 0, c.maxStatsAccel, c.maxStatsTopSpeed, c.maxStatsDownforce, c.maxStatsToggleKey,
-            c.mpEnabled ? 1 : 0, c.mpPlayerSlot, c.mpPort, c.mpHostIP.c_str(),
+            c.mpEnabled ? 1 : 0, c.mpPlayerSlot, c.mpPort, c.mpHostIP.c_str(), c.mpPlayerName.c_str(),
+            c.mpShowNameplates ? 1 : 0, c.mpSyncWeapons ? 1 : 0, c.mpSyncCars ? 1 : 0,
             c.mpAutoSyncStart ? 1 : 0, c.mpAutoStartMaxWaitSec, c.mpAutoGridSwap ? 1 : 0,
             c.unlockAllEnabled ? 1 : 0, c.unlockAllEnabled ? 1 : 0, c.unlockFlameWheels
         );

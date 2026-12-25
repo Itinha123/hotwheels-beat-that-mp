@@ -230,7 +230,7 @@ private:
         const double slowPct = (d.frames > 0) ? (100.0 * slow / d.frames) : 0.0;
 
         add("==================================================================\n");
-        add(" Corrida #%u | Voce = Jogador %d | BeatThatMod v3.1\n", static_cast<unsigned>(d.instanceId), localSlot);
+        add(" Corrida #%u | Voce = Jogador %d | BeatThatMod v4.0 (BeatThatNet v5)\n", static_cast<unsigned>(d.instanceId), localSlot);
         add("==================================================================\n");
         add("Quadros medidos: %u | media %.1f ms (~%.0f FPS) | pior %.0f ms\n",
             d.frames, avg, (avg > 0.0 ? 1000.0 / avg : 0.0), d.maxMs);

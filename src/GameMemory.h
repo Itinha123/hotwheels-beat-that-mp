@@ -24,15 +24,35 @@ namespace Addresses {
 
     // Funcoes alvo para MinHook (confirmadas em HOT.exe, base 0x00400000)
     // void __thiscall Vehicle_UpdateSubsystems(Vehicle* this)  -- usa g_deltaTime global
-    inline uintptr_t UpdatePhysics     = 0x00458580;
-    inline uintptr_t UpdateBoostVFunc  = 0x004321A0; // VTable @ 0x008A015C
-    inline uintptr_t HudBoostBarUpdate = 0x004508B0; // void __thiscall GSHUD_HOTBAR::Update(void* this) - barra superior direita!
-    inline uintptr_t StopBoost         = 0x00474080; // ecx = &vehicle + 0x1308
-    inline uintptr_t ExtendBoost       = 0x00474600; // ecx = &vehicle + 0x1308
-    inline uintptr_t NpActorVTable     = 0x008D3424; // PhysX 2.4 NxActor (NpActor) vtable
-    inline uintptr_t ReadAIParams      = 0x0066A490; // void __thiscall AIParams::ReadScript(void* this, void* parser)
-    inline uintptr_t ReadCatchupParams = 0x004C2690; // void __thiscall CatchupParams::ReadScript(void* this, void* parser)
-    inline uintptr_t AIUpdate          = 0x0;        // Nao necessario; IA ajustada via ReadAIParams/ReadCatchupParams
+    inline uintptr_t UpdatePhysics        = 0x00458580; // vtable + 0x18
+    inline uintptr_t SyncPhysicsAndWheels = 0x0063DDF0; // uint8_t __thiscall(void* veh), vtable + 0x20 (chassis + 4 rodas)
+    inline uintptr_t UpdateBoostVFunc     = 0x004321A0; // VTable @ 0x008A015C
+    inline uintptr_t HudBoostBarUpdate    = 0x004508B0; // void __thiscall GSHUD_HOTBAR::Update(void* this) - barra superior direita!
+    inline uintptr_t StopBoost            = 0x00474080; // ecx = &vehicle + 0x1308
+    inline uintptr_t ExtendBoost          = 0x00474600; // ecx = &vehicle + 0x1308
+    inline uintptr_t NpActorVTable        = 0x008D3424; // PhysX 2.4 NxActor (NpActor) vtable
+    inline uintptr_t ReadAIParams         = 0x0066A490; // void __thiscall AIParams::ReadScript(void* this, void* parser)
+    inline uintptr_t ReadCatchupParams    = 0x004C2690; // void __thiscall CatchupParams::ReadScript(void* this, void* parser)
+    inline uintptr_t AIUpdate             = 0x0;        // Nao necessario; IA ajustada via ReadAIParams/ReadCatchupParams
+
+    // Selecao deterministica de carros, pinturas e grid (v4.0)
+    inline uintptr_t SetupTournamentRacers = 0x00437A40; // void __thiscall(void* this, uintptr_t lineupStruct), ret 4
+    inline uintptr_t SetupSingleRaceRacers = 0x00437BB0; // void __thiscall(void* this, uintptr_t lineupStruct, uintptr_t outPairs, int skin1Based), ret 0xC
+    inline uintptr_t SetSelectedCarId      = 0x0041EDE0; // void __thiscall(void* this, int fieldIdx, int carDefId, int playerIdx), ret 0xC
+    inline uintptr_t GetVehicleDefById     = 0x00422550; // void* __cdecl(int carDefId)
+    inline uintptr_t RacerDescSetVehDef    = 0x00433420; // void __thiscall(void* racerDesc, void* vehDef, int slot), ret 8
+    inline uintptr_t RacerDescFinalize     = 0x00433440; // void __thiscall(void* racerDesc), ret
+
+    // Sincronizacao exata do "GO!" nativo e cronometro de corrida (v4.0)
+    inline uintptr_t UpdateRaceTimer       = 0x004AB540; // int __thiscall(void* raceState), ret
+
+    // Armas / Poderzinhos em tempo real (PvP, v4.0)
+    inline uintptr_t ApplyWeaponHit        = 0x00457C70; // void __thiscall(void* victimVeh, const void* hitParams), ret 4
+    inline uintptr_t EventSetObject        = 0x005A0460; // void __thiscall(void* evt, const char* key, void* obj, int flag)
+    inline uintptr_t PlayerHitConfirm      = 0x0044D300; // void __thiscall(void* mgr, int soundOrHudId, int arg)
+
+    // Overlay de nomes acima dos carros (sem hookar vtable do d3d9.dll!)
+    inline uintptr_t RendererPreEndScene   = 0x0054B7D0; // void __thiscall(void* renderer, int arg), ret 4
 
     // Desbloqueio Total (Carros, Pinturas, Zonas, Pistas, Arenas e 781 Rodas de Fogo)
     inline uintptr_t MasterUnlockFlag     = 0x00953D70; // uint8_t (1 = libera todas as zonas, pistas, modos e carro supremo)
@@ -42,7 +62,14 @@ namespace Addresses {
     inline uintptr_t ItemDefIsLockedPatch = 0x00460460; // 8A 41 60 C3 (mov al,[ecx+60h]; ret) -> 32 C0 C3 90 (xor al,al; ret)
 
     // Globais
-    inline uintptr_t GlobalDeltaTime   = 0x00960B14; // float dt
+    inline uintptr_t GlobalDeltaTime        = 0x00960B14; // float dt
+    inline uintptr_t GlobalRacersArray      = 0x00953C90; // uintptr_t[6] (racer + 0x10 = Vehicle*)
+    inline uintptr_t SingleRaceCarSelectBase= 0x00954DE0; // *(int32_t*)(base + 0x124) = CarId 2500..2529 (0x9C4..0x9E1)
+    inline uintptr_t SelectedSkinGlobal     = 0x00953BD0; // int32_t (1..4)
+    inline uintptr_t ProfileMgrGlobal       = 0x00953D80; // vtable[0x18/4]() -> +0x3C = int32_t skin 1..4
+    inline uintptr_t GlobalRaceStatePtr     = 0x0095A090; // rs: *(int32_t*)(rs + 0x08A4) == 2 quando GO!; *(float*)(rs + 0x08AC) = timer interno
+    inline uintptr_t GlobalRaceElapsedTime  = 0x0095A094; // float tempo de corrida decorrido
+    inline uintptr_t GlobalRendererPtr      = 0x0095BB64; // +0x04 viewMat[16], +0xB8 IDirect3DDevice9*, +0x304 projMat[16]
 
     // Ponteiros globais de gerenciador de veiculos (aguardando mapeamento)
     inline uintptr_t PlayerVehiclePtr  = 0x0;

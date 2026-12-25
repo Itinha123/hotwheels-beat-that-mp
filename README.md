@@ -1,12 +1,19 @@
-# Hot Wheels: Beat That! — Remaster HD + Mecânicas + IA + Multiplayer 3 Jogadores (`BeatThatMod v3.1`)
+# Hot Wheels: Beat That! — Remaster HD + Mecânicas + IA + Multiplayer 3 Jogadores (`BeatThatMod v4.0`)
 
 Pacote completo para **Hot Wheels: Beat That! (PC, 2007)** que entrega a experiência completa do Remaster + Multiplayer Online para **3 pessoas, cada uma no seu próprio PC e na sua tela cheia individual**:
 
 - **Gráficos Remaster HD:** 221 texturas reconstruídas por IA (*Real-ESRGAN*) via `uMod` + **ReShade 6.9** calibrado (sombras de contato 3D `MXAO`, `SMAA`, `Deband`, nitidez `CAS`, sem estouro de branco).
 - **Resolução Nativa Widescreen (1080p/4K) + 20 Músicas Restauradas:** libera a resolução nativa do seu monitor com gráficos no máximo e corrige o bug original do jogo que repetia apenas a 1ª música em todas as pistas.
-- **Nova Mecânica & Atributos Máximos:** **Super Pulo** vertical com `Espaço` durante o Nitro + modo **MaxStats** (`F10` liga/desliga ao vivo).
+- **Nova Mecânica & Atributos Máximos:** **Super Pulo** vertical com `Espaço` durante o Nitro + modo **MaxStats** (`F10` liga/desliga ao vivo; desativado por padrão na `v4.0` para zero empurrão lateral em curvas/drifts).
 - **Nova IA dos Bots (`v1.7`):** bots seguem o melhor traçado, quebram paredes dos atalhos sem hesitar, disputam posição roda-a-roda e **não freiam na frente para esperar**.
-- **Multiplayer Online 3 Jogadores (`BeatThatNet v4 / Mod v3.1 — Zero-Lag Async 64 Hz`):** thread de rede assíncrona dedicada (zero quedas de FPS), física real `PhysX 2.4` conduzida por velocidade suave, descoberta automática contínua no **Radmin VPN**, distinção inteligente entre amigo **no menu** vs **carregando a pista**, **Largada Simultânea 100% Automática** (sem precisar apertar `F4` ou `F5`!) e relatório pós-corrida em memória (`scripts\BeatThatMod_diag.txt`, gravado só após o fim da corrida).
+- **Multiplayer Online 3 Jogadores (`BeatThatNet v5 / Mod v4.0 — 100 Hz Async`):**
+  - **Carros e pinturas fixos** entre corridas e torneios (cada amigo aparece sempre com o carro e a pintura que escolheu);
+  - **Nome do Radmin VPN** flutuando acima do carro de cada amigo (com distância em metros quando afastado);
+  - **Rodas 100% alinhadas com a lataria** (sincronia antes de `SyncPhysicsAndWheels`, fim das rodas saindo para fora);
+  - **Largada e cronômetro nativos sincronizados** (fim da diferença de ~30 segundos no tempo final);
+  - **Armas / poderzinhos PvP em tempo real** com retransmissão automática;
+  - **Fim do empurrão lateral** em drifts/curvas e suavização anti-pico de Wi-Fi/Radmin;
+  - **Descoberta automática contínua** no **Radmin VPN** e relatório pós-corrida em `scripts\BeatThatMod_diag.txt`.
 - **Desbloqueio Total Automático (781 Rodas de Fogo):** libera **todos os carros, todas as pinturas, todas as zonas e todas as pistas/arenas** automaticamente em qualquer perfil (inclusive contas novas dos amigos que nunca jogaram a campanha!).
 
 ---
@@ -21,10 +28,10 @@ Acesse a [**Release v2.0.0**](../../releases/tag/v2.0.0) e baixe:
 - **Amigo 1 (`Jogador 2`):** [`Pacote_Amigo1_Jogador2.zip`](../../releases/download/v2.0.0/Pacote_Amigo1_Jogador2.zip)
 - **Amigo 2 (`Jogador 3`):** [`Pacote_Amigo2_Jogador3.zip`](../../releases/download/v2.0.0/Pacote_Amigo2_Jogador3.zip)
 
-### Opção B — Atualização Instantânea para `v3.1` (~120 KB, só para quem já instalou antes!)
-> **Importante:** todos os 3 jogadores devem usar a `v3.1` (`BeatThatNet v4`) para compatibilidade do protocolo de rede.
+### Opção B — Atualização Instantânea para `v4.0` (~125 KB, só para quem já instalou antes!)
+> **Importante:** todos os 3 jogadores devem usar a `v4.0` (`BeatThatNet v5`, pacote de 244 bytes) para compatibilidade do protocolo de rede.
 
-Se você **já instalou** o pacote completo anteriormente e só quer atualizar para o **Multiplayer v3.1 (Zero-Lag + Fase de Carregamento + Diagnóstico Pós-Corrida + 781 Rodas de Fogo)** sem mexer no seu `PlayerSlot`:
+Se você **já instalou** o pacote completo anteriormente e só quer atualizar para o **Multiplayer v4.0 (Carros/Pinturas Fixos + Nomes Radmin + Rodas Alinhadas + Armas PvP + Cronômetro Sincronizado + Fim do Empurrão Lateral)** sem mexer no seu `PlayerSlot`:
 - **Qualquer amigo (`Jogador 2` ou `Jogador 3`):** [`Atualizacao_Rapida_Desbloqueio_781.zip`](../../releases/download/v2.0.0/Atualizacao_Rapida_Desbloqueio_781.zip) *(extraia dentro de `Hot Wheels\Bin\` substituindo `scripts\BeatThatMod.asi` com o jogo fechado)*.
 
 ---

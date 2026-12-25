@@ -23,21 +23,24 @@
 #include "Config.h"
 #include "Diagnostics.h"
 #include "GameMemory.h"
+#include "NameplateOverlay.h"
 
 namespace Multiplayer {
 
 // ============================================================================
-//  PROTOCOLO BINARIO UDP - BeatThatNet v3 (Zero-Lag Async + Auto-Sync Start)
-//  - Zero chamadas de rede/disco na thread principal do DirectX 9 / PhysX!
-//  - Relogio de microssegundos (QueryPerformanceCounter) sem jitter de 15.6ms!
-//  - Conducao fisica suave por velocidade (setLinearVelocity) para colisoes
-//    naturais e zero reconstrucao desnecessaria de arvore AABB no PhysX!
-//  - Descoberta automatica continua (Menu + Corrida) e Largada Simultanea
-//    100% AUTOMATICA (espera todos os amigos online carregarem a pista)!
+//  PROTOCOLO BINARIO UDP - BeatThatNet v5 (BeatThatMod v4.0)
+//  - 244 bytes por pacote a 100 Hz em corrida / 15 Hz no menu (zero fragmentacao)
+//  - Slots deterministicos via GlobalRacersArray (0x00953C90) + sync de carro/pintura
+//  - Nome do Radmin VPN flutuando acima dos carros dos amigos
+//  - Pre-hook em SyncPhysicsAndWheels (0x0063DDF0): chassis + 4 rodas 100% alinhados
+//  - GO! nativo exato (0x0095A090 + 0x08A4) + cronometro zerado no mesmo instante
+//  - Sincronizacao de armas/poderzinhos PvP em tempo real com retransmissao 320 ms
 // ============================================================================
 
-inline constexpr uint32_t kNetMagic   = 0x48574D50u; // 'HWMP'
-inline constexpr uint8_t  kNetVersion = 4;
+inline constexpr uint32_t kNetMagic       = 0x48574D50u; // 'HWMP'
+inline constexpr uint8_t  kNetVersion     = 5;
+inline constexpr int32_t  kMinCarDefId    = 2500; // 0x9C4
+inline constexpr int32_t  kMaxCarDefId    = 2529; // 0x9E1
 
 enum RacePhase : uint8_t {
     PHASE_MENU_LOADING    = 0, // No menu ou na tela de carregamento
@@ -52,6 +55,10 @@ enum NetPacketFlags : uint8_t {
     PKT_FLAG_IN_RACE  = 1 << 0,
     PKT_FLAG_RELAYED  = 1 << 1,
     PKT_FLAG_HAS_BOTS = 1 << 2,
+};
+
+enum CarMetaFlags : uint8_t {
+    CAR_META_VALID = 1 << 0,
 };
 
 #pragma pack(push, 1)
@@ -84,26 +91,40 @@ struct NetEndpointInfo {
     uint8_t  active       = 0;
 }; // 8 bytes
 
-// Pacote compacto (168 bytes sem bots extras = 1/9 de um MTU VPN -> zero fragmentacao e baixissimo jitter!)
-struct NetPacketV3 {
-    uint32_t         magic          = kNetMagic;
-    uint8_t          version        = kNetVersion;
-    uint8_t          originSlot     = 1; // 1..3
-    uint8_t          racePhase      = PHASE_MENU_LOADING;
-    uint8_t          flags          = 0;
-    uint32_t         seq            = 0;
-    uint32_t         launchToken    = 0; // ID unico da largada automatica atual
-    uint16_t         goRemainingMs  = 0; // ms restantes ate soltar todos juntos
-    uint16_t         raceInstanceId = 0; // incrementa a cada nova corrida/restart
-    GameMemory::Vec3 trackOriginP0{};    // Posicao original 1P da pista (confirma mesma pista!)
-    NetEndpointInfo  knownPeers[3]{};    // 24 bytes: mesh discovery automatico entre os 3 PCs
-    NetCarKinematics playerCar{};        // 96 bytes: estado fisico completo do jogador
+struct NetWeaponHitEvent {
+    uint32_t hitSeq       = 0;
+    uint8_t  attackerSlot = 0; // 1..3
+    uint8_t  targetSlot   = 0; // 1..3
+    uint16_t reservedHit  = 0;
+    uint8_t  rawParams[52]{};
+}; // 60 bytes
+
+struct NetPacketV5 {
+    uint32_t          magic           = kNetMagic;
+    uint8_t           version         = kNetVersion;
+    uint8_t           originSlot      = 1; // 1..3
+    uint8_t           racePhase       = PHASE_MENU_LOADING;
+    uint8_t           flags           = 0;
+    uint32_t          seq             = 0;
+    uint32_t          launchToken     = 0; // ID unico da largada automatica atual
+    uint16_t          goRemainingMs   = 0; // ms restantes ate soltar todos juntos
+    uint16_t          raceInstanceId  = 0; // incrementa a cada nova corrida/restart
+    GameMemory::Vec3  trackOriginP0{};     // Posicao original 1P da pista (confirma mesma pista!)
+    NetEndpointInfo   knownPeers[3]{};     // 24 bytes: mesh discovery automatico entre os 3 PCs
+    NetCarKinematics  playerCar{};         // 96 bytes: estado fisico completo do jogador
+    int32_t           selectedCarId   = 0; // 4 bytes: ID do carro escolhido (2500..2529)
+    uint8_t           selectedSkinIdx = 0; // 1 byte: pintura (0..3)
+    uint8_t           carMetaFlags    = 0; // 1 byte: CAR_META_VALID
+    uint16_t          carMetaReserved = 0; // 2 bytes
+    char              playerName[Nameplate::kMaxNameLen]{}; // 24 bytes: Alias Radmin VPN
+    NetWeaponHitEvent weaponHit{};         // 60 bytes: evento PvP de arma/poderzinho
 };
 #pragma pack(pop)
 
-static_assert(sizeof(NetCarKinematics) == 96,  "NetCarKinematics deve ter 96 bytes");
-static_assert(sizeof(NetEndpointInfo)  == 8,   "NetEndpointInfo deve ter 8 bytes");
-static_assert(sizeof(NetPacketV3)      == 152, "NetPacketV3 deve ter 152 bytes");
+static_assert(sizeof(NetCarKinematics)  == 96,  "NetCarKinematics deve ter 96 bytes");
+static_assert(sizeof(NetEndpointInfo)   == 8,   "NetEndpointInfo deve ter 8 bytes");
+static_assert(sizeof(NetWeaponHitEvent) == 60,  "NetWeaponHitEvent deve ter 60 bytes");
+static_assert(sizeof(NetPacketV5)       == 244, "NetPacketV5 deve ter 244 bytes");
 
 // ============================================================================
 //  RELOGIO MONOTONICO DE ALTA PRECISAO (MICROSSEGUNDOS)
@@ -124,11 +145,15 @@ inline double NowSec() {
 //  FUNCOES PHYSX 2.4 (NpActor @ vtable 0x008D3424) E NATIVAS DO HOT.exe
 // ============================================================================
 
-using NxSetVec3Fn       = void(__thiscall*)(void* actor, const GameMemory::Vec3* v);
-using NxSetQuatFn       = void(__thiscall*)(void* actor, const NetQuat* q);
-using NxGetVec3Fn       = GameMemory::Vec3*(__thiscall*)(void* actor, GameMemory::Vec3* out);
-using NxGetQuatFn       = NetQuat*(__thiscall*)(void* actor, NetQuat* out);
-using VehicleIsPlayerFn = bool(__thiscall*)(void* vehicle, int checkAttachments);
+using NxSetVec3Fn         = void(__thiscall*)(void* actor, const GameMemory::Vec3* v);
+using NxSetQuatFn         = void(__thiscall*)(void* actor, const NetQuat* q);
+using NxGetVec3Fn         = GameMemory::Vec3*(__thiscall*)(void* actor, GameMemory::Vec3* out);
+using NxGetQuatFn         = NetQuat*(__thiscall*)(void* actor, NetQuat* out);
+using VehicleIsPlayerFn   = bool(__thiscall*)(void* vehicle, int checkAttachments);
+using GetVehicleDefByIdFn = void*(__cdecl*)(int carDefId);
+using RacerDescSetVehFn   = void(__thiscall*)(void* racerDesc, void* vehDef, int slot);
+using RacerDescFinalizeFn = void(__thiscall*)(void* racerDesc);
+using ProfileGetActiveFn  = uintptr_t(__thiscall*)(void* profileMgr);
 
 inline constexpr uintptr_t kAddrVehicleIsPlayer = 0x00601860;
 
@@ -221,6 +246,114 @@ inline bool SafeCallIsHumanPlayer(uintptr_t veh) {
     }
 }
 
+// ============================================================================
+//  MAPEAMENTO DETERMINISTICO DE SLOTS VIA GlobalRacersArray (0x00953C90)
+//  g_racers[0] = Jogador local | g_racers[1] = Amigo A | g_racers[2] = Amigo B
+// ============================================================================
+
+inline int MapRacerIndexToRemoteSlot(int localSlot, int racerIdx) {
+    if (racerIdx == 1) return (localSlot == 2) ? 1 : 2;
+    if (racerIdx == 2) return (localSlot == 3) ? 1 : 3;
+    return 0;
+}
+
+inline int FindRacerIndexForVehicle(uintptr_t veh) {
+    if (!GameMemory::IsValidAddress(veh)) return -1;
+    if (!GameMemory::IsValidAddress(GameMemory::Addresses::GlobalRacersArray)) return -1;
+
+    __try {
+        const auto* racers = reinterpret_cast<const uintptr_t*>(GameMemory::Addresses::GlobalRacersArray);
+        for (int i = 0; i < 6; ++i) {
+            const uintptr_t racer = racers[i];
+            if (!GameMemory::IsValidAddress(racer)) continue;
+            uintptr_t rVeh = 0;
+            if (GameMemory::SafeRead<uintptr_t>(racer, 0x10, rVeh) && rVeh == veh) {
+                return i;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return -1;
+}
+
+inline uintptr_t GetRacerVehicleByIndex(int racerIdx) {
+    if (racerIdx < 0 || racerIdx >= 6) return 0;
+    if (!GameMemory::IsValidAddress(GameMemory::Addresses::GlobalRacersArray)) return 0;
+    uintptr_t racer = 0;
+    if (!GameMemory::SafeReadAbsolute<uintptr_t>(
+            GameMemory::Addresses::GlobalRacersArray + static_cast<uintptr_t>(racerIdx) * sizeof(uintptr_t),
+            racer)
+        || !GameMemory::IsValidAddress(racer)) {
+        return 0;
+    }
+    uintptr_t veh = 0;
+    if (!GameMemory::SafeRead<uintptr_t>(racer, 0x10, veh) || !GameMemory::IsValidAddress(veh)) {
+        return 0;
+    }
+    return veh;
+}
+
+// ============================================================================
+//  ESTADO NATIVO DO "GO!" E CRONOMETRO (0x0095A090 / 0x0095A094)
+// ============================================================================
+
+inline bool IsNativeGoStateActive() {
+    uintptr_t rs = 0;
+    if (!GameMemory::SafeReadAbsolute<uintptr_t>(GameMemory::Addresses::GlobalRaceStatePtr, rs)
+        || !GameMemory::IsValidAddress(rs)) {
+        return false;
+    }
+    int32_t state = 0;
+    if (!GameMemory::SafeRead<int32_t>(rs, 0x08A4, state)) {
+        return false;
+    }
+    return state >= 2;
+}
+
+inline void ResetNativeRaceTimer() {
+    __try {
+        if (GameMemory::IsValidAddress(GameMemory::Addresses::GlobalRaceElapsedTime)) {
+            *reinterpret_cast<float*>(GameMemory::Addresses::GlobalRaceElapsedTime) = 0.0f;
+        }
+        uintptr_t rs = 0;
+        if (GameMemory::SafeReadAbsolute<uintptr_t>(GameMemory::Addresses::GlobalRaceStatePtr, rs)
+            && GameMemory::IsValidAddress(rs)) {
+            *reinterpret_cast<float*>(rs + 0x08AC) = 0.0f;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+inline int ReadSelectedSkin0Based() {
+    __try {
+        uintptr_t profMgr = 0;
+        if (GameMemory::SafeReadAbsolute<uintptr_t>(GameMemory::Addresses::ProfileMgrGlobal, profMgr)
+            && GameMemory::IsValidAddress(profMgr)) {
+            uintptr_t* vtbl = *reinterpret_cast<uintptr_t**>(profMgr);
+            if (vtbl && GameMemory::IsValidAddress(reinterpret_cast<uintptr_t>(vtbl))) {
+                auto getActive = reinterpret_cast<ProfileGetActiveFn>(vtbl[0x18 / 4]);
+                if (getActive) {
+                    const uintptr_t activeProf = getActive(reinterpret_cast<void*>(profMgr));
+                    int32_t skin1 = 0;
+                    if (GameMemory::IsValidAddress(activeProf)
+                        && GameMemory::SafeRead<int32_t>(activeProf, 0x3C, skin1)
+                        && skin1 >= 1 && skin1 <= 4) {
+                        return skin1 - 1;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    int32_t gSkin = 0;
+    if (GameMemory::SafeReadAbsolute<int32_t>(GameMemory::Addresses::SelectedSkinGlobal, gSkin)
+        && gSkin >= 1 && gSkin <= 4) {
+        return gSkin - 1;
+    }
+    return 0;
+}
+
 inline bool CaptureCarKinematics(uintptr_t veh, NetCarKinematics& out) {
     if (!GameMemory::IsValidAddress(veh)) return false;
     if (!GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Position, out.pos)) return false;
@@ -268,51 +401,61 @@ inline bool CaptureCarKinematics(uintptr_t veh, NetCarKinematics& out) {
     return true;
 }
 
-// Conducao fisica de duplo modo:
-//   - hardSnap=true (largada, teleporte ou erro > 4.5m): reposiciona via setGlobalPosition.
-//   - hardSnap=false (corrida normal): guia o NxActor por velocidade continua (setLinearVelocity),
-//     eliminando 100% o custo de refit da arvore AABB do PhysX e deixando colisoes naturais!
-inline void DriveVehicleKinematics(uintptr_t veh, const NetCarKinematics& st, bool hardSnap) {
+// Move APENAS o NxActor antes de SyncPhysicsAndWheels (0x0063DDF0):
+// o proprio HOT.exe copia o chassis E as 4 rodas juntos no mesmo quadro (fim das rodas saindo da lataria!).
+inline void DriveNxActorOnly(uintptr_t veh, const NetCarKinematics& st, bool hardSnap, float maxServoDelta = 10.0f) {
     if (!GameMemory::IsValidAddress(veh) || !IsFiniteVec3(st.pos)) return;
 
     uintptr_t actor = 0;
-    if (GameMemory::SafeRead<uintptr_t>(veh, GameMemory::VehicleOffsets::NxActorPtr, actor) && IsValidNpActor(actor)) {
-        uintptr_t* vtbl = *reinterpret_cast<uintptr_t**>(actor);
-        auto getPosFn    = reinterpret_cast<NxGetVec3Fn>(vtbl[0x028 / 4]);
-        auto setPosFn    = reinterpret_cast<NxSetVec3Fn>(vtbl[0x018 / 4]);
-        auto setQuatFn   = reinterpret_cast<NxSetQuatFn>(vtbl[0x020 / 4]);
-        auto setLinVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0D8 / 4]);
-        auto setAngVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0DC / 4]);
-
-        const NetQuat q = IsFiniteQuat(st.quat) ? NormalizeQuat(st.quat) : NetQuat{};
-        const GameMemory::Vec3 av = IsFiniteVec3(st.angVel, 50.0f) ? st.angVel : GameMemory::Vec3{};
-        const GameMemory::Vec3 baseLv = IsFiniteVec3(st.linVel, 400.0f) ? st.linVel : GameMemory::Vec3{};
-
-        __try {
-            GameMemory::Vec3 curActorPos = st.pos;
-            getPosFn(reinterpret_cast<void*>(actor), &curActorPos);
-            const float errSq = IsFiniteVec3(curActorPos) ? DistSqVec3(st.pos, curActorPos) : 999.0f;
-
-            if (hardSnap || errSq > (4.5f * 4.5f)) {
-                setPosFn(reinterpret_cast<void*>(actor), &st.pos);
-                setQuatFn(reinterpret_cast<void*>(actor), &q);
-                setLinVelFn(reinterpret_cast<void*>(actor), &baseLv);
-                setAngVelFn(reinterpret_cast<void*>(actor), &av);
-            } else {
-                // Corrige posicao via velocidade proporcional suave (Kp = 11.0/s) sem quebrar contatos PhysX!
-                const GameMemory::Vec3 servoVel = ClampVec3Magnitude({
-                    baseLv.x + (st.pos.x - curActorPos.x) * 11.0f,
-                    baseLv.y + (st.pos.y - curActorPos.y) * 11.0f,
-                    baseLv.z + (st.pos.z - curActorPos.z) * 11.0f
-                }, 320.0f);
-                setQuatFn(reinterpret_cast<void*>(actor), &q);
-                setLinVelFn(reinterpret_cast<void*>(actor), &servoVel);
-                setAngVelFn(reinterpret_cast<void*>(actor), &av);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
+    if (!GameMemory::SafeRead<uintptr_t>(veh, GameMemory::VehicleOffsets::NxActorPtr, actor) || !IsValidNpActor(actor)) {
+        return;
     }
 
+    uintptr_t* vtbl = *reinterpret_cast<uintptr_t**>(actor);
+    auto getPosFn    = reinterpret_cast<NxGetVec3Fn>(vtbl[0x028 / 4]);
+    auto setPosFn    = reinterpret_cast<NxSetVec3Fn>(vtbl[0x018 / 4]);
+    auto setQuatFn   = reinterpret_cast<NxSetQuatFn>(vtbl[0x020 / 4]);
+    auto setLinVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0D8 / 4]);
+    auto setAngVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0DC / 4]);
+
+    const NetQuat q = IsFiniteQuat(st.quat) ? NormalizeQuat(st.quat) : NetQuat{};
+    const GameMemory::Vec3 av = IsFiniteVec3(st.angVel, 50.0f) ? st.angVel : GameMemory::Vec3{};
+    const GameMemory::Vec3 baseLv = IsFiniteVec3(st.linVel, 400.0f) ? st.linVel : GameMemory::Vec3{};
+
+    __try {
+        GameMemory::Vec3 curActorPos = st.pos;
+        getPosFn(reinterpret_cast<void*>(actor), &curActorPos);
+        const float errSq = IsFiniteVec3(curActorPos) ? DistSqVec3(st.pos, curActorPos) : 999.0f;
+
+        if (hardSnap || errSq > (2.2f * 2.2f)) {
+            setPosFn(reinterpret_cast<void*>(actor), &st.pos);
+            setQuatFn(reinterpret_cast<void*>(actor), &q);
+            setLinVelFn(reinterpret_cast<void*>(actor), &baseLv);
+            setAngVelFn(reinterpret_cast<void*>(actor), &av);
+        } else {
+            // Servo suave com correcao maxima limitada (<= 10 m/s) para nao arremessar carros proximos apos picos de ping!
+            const GameMemory::Vec3 corrDelta = ClampVec3Magnitude({
+                (st.pos.x - curActorPos.x) * 9.5f,
+                (st.pos.y - curActorPos.y) * 9.5f,
+                (st.pos.z - curActorPos.z) * 9.5f
+            }, maxServoDelta);
+            const GameMemory::Vec3 servoVel = ClampVec3Magnitude({
+                baseLv.x + corrDelta.x,
+                baseLv.y + corrDelta.y,
+                baseLv.z + corrDelta.z
+            }, 140.0f);
+            setQuatFn(reinterpret_cast<void*>(actor), &q);
+            setLinVelFn(reinterpret_cast<void*>(actor), &servoVel);
+            setAngVelFn(reinterpret_cast<void*>(actor), &av);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Mantem o NxActor e campos logicos alinhados (usado no swap de grid e hold inicial)
+inline void DriveVehicleKinematics(uintptr_t veh, const NetCarKinematics& st, bool hardSnap) {
+    if (!GameMemory::IsValidAddress(veh) || !IsFiniteVec3(st.pos)) return;
+    DriveNxActorOnly(veh, st, hardSnap);
     GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::RightVec, st.right);
     GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::UpVec, st.up);
     GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::ForwardVec, st.forward);
@@ -323,7 +466,7 @@ inline void DriveVehicleKinematics(uintptr_t veh, const NetCarKinematics& st, bo
     GameMemory::SafeWrite<uint8_t>(veh, GameMemory::VehicleOffsets::SuperchargeActive, st.boosting);
 }
 
-// Mantem o carro 100% fixo no slot de largada enquanto mede a aceleracao real (m/s^2) do "GO!" nativo do HOT.exe
+// Sonda de fallback caso GlobalRaceStatePtr (0x0095A090) esteja indisponivel
 inline bool HoldAndProbeNativeGo(uintptr_t veh, const NetCarKinematics& holdPose, float dt, double elapsedSinceEnter, int& goStreak, float& maxFwd) {
     if (!GameMemory::IsValidAddress(veh) || !IsFiniteVec3(holdPose.pos)) return false;
 
@@ -347,44 +490,28 @@ inline bool HoldAndProbeNativeGo(uintptr_t veh, const NetCarKinematics& holdPose
             GameMemory::Vec3 lv{};
             getLinVelFn(reinterpret_cast<void*>(actor), &lv);
             if (IsFiniteVec3(lv, 500.0f)) {
-                // Velocidade zerada a cada quadro: mede aceleracao real (m/s^2) independente de 30/60/144 FPS!
-                // Ignora os primeiros 2.2s de acomodacao da suspensao no spawn (o 3-2-1 nativo dura >= 3.0s).
                 const float fwdSpd   = DotVec3(lv, fwd);
                 const float fwdAccel = fwdSpd / safeDt;
                 if (fwdSpd > maxFwd) maxFwd = fwdSpd;
-                if (elapsedSinceEnter >= 2.20 && fwdAccel > 7.5f && fwdSpd > 0.05f) {
+                if (elapsedSinceEnter >= 2.80 && fwdAccel > 7.5f && fwdSpd > 0.05f) {
                     ++goStreak;
                 } else {
                     goStreak = 0;
                 }
                 detectedGo = (goStreak >= 5);
-                const GameMemory::Vec3 dampedLv = zeroVec;
-                setPosFn(reinterpret_cast<void*>(actor), &holdPose.pos);
-                setQuatFn(reinterpret_cast<void*>(actor), &q);
-                setLinVelFn(reinterpret_cast<void*>(actor), &dampedLv);
-                setAngVelFn(reinterpret_cast<void*>(actor), &zeroVec);
-            } else {
-                setPosFn(reinterpret_cast<void*>(actor), &holdPose.pos);
-                setQuatFn(reinterpret_cast<void*>(actor), &q);
-                setLinVelFn(reinterpret_cast<void*>(actor), &zeroVec);
-                setAngVelFn(reinterpret_cast<void*>(actor), &zeroVec);
             }
+            setPosFn(reinterpret_cast<void*>(actor), &holdPose.pos);
+            setQuatFn(reinterpret_cast<void*>(actor), &q);
+            setLinVelFn(reinterpret_cast<void*>(actor), &zeroVec);
+            setAngVelFn(reinterpret_cast<void*>(actor), &zeroVec);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
-
-    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::RightVec, holdPose.right);
-    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::UpVec, holdPose.up);
-    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::ForwardVec, holdPose.forward);
-    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Position, holdPose.pos);
-    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Velocity, GameMemory::Vec3{});
-    GameMemory::SafeWrite<float>(veh, GameMemory::VehicleOffsets::RealSpeed, 0.0f);
-    GameMemory::SafeWrite<uint8_t>(veh, GameMemory::VehicleOffsets::SuperchargeActive, 0);
     return detectedGo;
 }
 
 // ============================================================================
-//  GERENCIADOR MULTIPLAYER v3.0 (ASYNC SEND/RECV + AUTO-LOBBY SIMULTANEO)
+//  GERENCIADOR MULTIPLAYER v4.0 (BeatThatNet v5 - 100 Hz Async)
 // ============================================================================
 
 enum AudioAlertType : int {
@@ -409,6 +536,12 @@ public:
         const int clampedSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
         const uint16_t localPort = static_cast<uint16_t>(
             (cfg.mpLocalPort > 0) ? cfg.mpLocalPort : cfg.mpPort);
+
+        char resolvedName[Nameplate::kMaxNameLen]{};
+        Nameplate::ResolveLocalPlayerName(cfg, resolvedName);
+        EnterCriticalSection(&m_lock);
+        std::memcpy(m_localPlayerName, resolvedName, Nameplate::kMaxNameLen);
+        LeaveCriticalSection(&m_lock);
 
         if (!cfg.mpEnabled) {
             Shutdown();
@@ -440,7 +573,6 @@ public:
             setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
             setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
 
-            // Prioridade DSCP Low-Delay para pacotes de tempo real
             int tos = 0x28;
             setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
 
@@ -498,6 +630,7 @@ public:
             m_wsaInit = false;
         }
         m_boundPort = 0;
+        m_isHoldingGrid.store(false);
     }
 
     void NotifyTrackReloading() {
@@ -505,11 +638,210 @@ public:
         m_loadingSinceSec.store(NowSec());
     }
 
+    bool IsHoldingStartGrid() const {
+        return m_isHoldingGrid.load();
+    }
+
+    int GetLocalSlot() const {
+        return m_localSlotAtomic.load();
+    }
+
+    const char* GetLocalPlayerNameCopy(char outBuf[Nameplate::kMaxNameLen]) {
+        EnterCriticalSection(&m_lock);
+        std::memcpy(outBuf, m_localPlayerName, Nameplate::kMaxNameLen);
+        LeaveCriticalSection(&m_lock);
+        return outBuf;
+    }
+
     Diag::Collector& Diagnostics() { return m_diag; }
 
-    // Chamado em ModMainThread (~16ms): apenas verifica tecla opcional de destravamento imediato (Tab / F5)
+    void UpdateLocalCarSelection(int carDefId, int skinIdx0Based) {
+        if (carDefId < kMinCarDefId || carDefId > kMaxCarDefId) return;
+        const uint8_t clampedSkin = static_cast<uint8_t>(std::max(0, std::min(skinIdx0Based, 3)));
+        EnterCriticalSection(&m_lock);
+        m_outgoing.selectedCarId   = carDefId;
+        m_outgoing.selectedSkinIdx = clampedSkin;
+        m_outgoing.hasCarSelection = true;
+        LeaveCriticalSection(&m_lock);
+    }
+
+    void PollLocalCarSelection() {
+        int32_t carId = 0;
+        if (GameMemory::SafeReadAbsolute<int32_t>(
+                GameMemory::Addresses::SingleRaceCarSelectBase + 0x124, carId)
+            && carId >= kMinCarDefId && carId <= kMaxCarDefId) {
+            const int skin0 = ReadSelectedSkin0Based();
+            UpdateLocalCarSelection(carId, skin0);
+        }
+    }
+
+    // Chamado ANTES de SetupSingleRaceRacers / SetupTournamentRacers:
+    // substitui os slots deterministicos 1 (Amigo A) e 2 (Amigo B) pelos carros/pinturas escolhidos!
+    void ApplyFriendCarsToLineup(uintptr_t lineupStruct, uintptr_t /*optPairsArray*/, const ModConfig& cfg) {
+        if (!cfg.mpEnabled || !cfg.mpSyncCars || !GameMemory::IsValidAddress(lineupStruct)) return;
+        if (!GameMemory::IsValidAddress(GameMemory::Addresses::GetVehicleDefById)
+            || !GameMemory::IsValidAddress(GameMemory::Addresses::RacerDescSetVehDef)
+            || !GameMemory::IsValidAddress(GameMemory::Addresses::RacerDescFinalize)) {
+            return;
+        }
+
+        const double now = NowSec();
+        const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
+
+        int friendCarId[2] = { 0, 0 };
+        uint8_t friendSkin[2] = { 0, 0 };
+        bool friendReady[2] = { false, false };
+
+        EnterCriticalSection(&m_lock);
+        for (int r = 0; r < 2; ++r) {
+            const int slot = MapRacerIndexToRemoteSlot(localSlot, r + 1);
+            if (slot < 1 || slot > 3) continue;
+            const RemotePeerRuntime& p = m_peers[slot - 1];
+            if (p.lastRecvSec > 0.0 && (now - p.lastRecvSec) < 45.0
+                && p.hasCarSelection
+                && p.selectedCarId >= kMinCarDefId && p.selectedCarId <= kMaxCarDefId) {
+                friendCarId[r] = p.selectedCarId;
+                friendSkin[r]  = static_cast<uint8_t>(std::min<int>(p.selectedSkinIdx, 3));
+                friendReady[r] = true;
+            }
+        }
+        LeaveCriticalSection(&m_lock);
+
+        auto getDefFn   = reinterpret_cast<GetVehicleDefByIdFn>(GameMemory::Addresses::GetVehicleDefById);
+        auto setVehFn   = reinterpret_cast<RacerDescSetVehFn>(GameMemory::Addresses::RacerDescSetVehDef);
+        auto finalizeFn = reinterpret_cast<RacerDescFinalizeFn>(GameMemory::Addresses::RacerDescFinalize);
+
+        __try {
+            for (int r = 0; r < 2; ++r) {
+                if (!friendReady[r]) continue;
+                const int racerIdx = r + 1;
+                void* vehDef = getDefFn(friendCarId[r]);
+                if (!vehDef) continue;
+
+                uintptr_t racerDesc = 0;
+                if (!GameMemory::SafeRead<uintptr_t>(lineupStruct, 0x4C + static_cast<uintptr_t>(racerIdx) * 4, racerDesc)
+                    || !GameMemory::IsValidAddress(racerDesc)) {
+                    continue;
+                }
+
+                // IMPORTANTE: NAO altera [racerDesc + 0x30] (guarda o indice do corredor 0..7!)
+                setVehFn(reinterpret_cast<void*>(racerDesc), vehDef, racerIdx);
+                finalizeFn(reinterpret_cast<void*>(racerDesc));
+                GameMemory::SafeWrite<uint8_t>(lineupStruct, 0x6C + static_cast<uintptr_t>(racerIdx), friendSkin[r]);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    int GetRemoteSlotForVehicle(uintptr_t veh) const {
+        if (!GameMemory::IsValidAddress(veh)) return 0;
+        const int localSlot = m_localSlotAtomic.load();
+        const int racerIdx = FindRacerIndexForVehicle(veh);
+        if (racerIdx == 1 || racerIdx == 2) {
+            return MapRacerIndexToRemoteSlot(localSlot, racerIdx);
+        }
+        if (racerIdx == 0 || racerIdx >= 3) {
+            return 0;
+        }
+        if (m_roster.aiCount >= 1 && m_roster.aiVehicles[0] == veh) {
+            return MapRacerIndexToRemoteSlot(localSlot, 1);
+        }
+        if (m_roster.aiCount >= 2 && m_roster.aiVehicles[1] == veh) {
+            return MapRacerIndexToRemoteSlot(localSlot, 2);
+        }
+        return 0;
+    }
+
+    void QueueOutgoingWeaponHit(int targetSlot, const uint8_t rawParams52[52]) {
+        if (targetSlot < 1 || targetSlot > 3 || !rawParams52) return;
+        const double now = NowSec();
+        EnterCriticalSection(&m_lock);
+        if (targetSlot == m_localSlot) {
+            LeaveCriticalSection(&m_lock);
+            return;
+        }
+        m_outgoingHit.hitSeq       = ++m_outgoingHitSeq;
+        m_outgoingHit.attackerSlot = static_cast<uint8_t>(m_localSlot);
+        m_outgoingHit.targetSlot   = static_cast<uint8_t>(targetSlot);
+        m_outgoingHit.reservedHit  = 0;
+        std::memcpy(m_outgoingHit.rawParams, rawParams52, sizeof(m_outgoingHit.rawParams));
+        m_outgoingHitUntilSec = now + 0.320; // Retransmite por 320 ms a 100 Hz!
+        LeaveCriticalSection(&m_lock);
+    }
+
+    bool PopIncomingWeaponHit(NetWeaponHitEvent& outHit) {
+        bool ok = false;
+        EnterCriticalSection(&m_lock);
+        if (m_hitQueueCount > 0) {
+            outHit = m_hitQueue[m_hitQueueHead];
+            m_hitQueueHead = (m_hitQueueHead + 1) % kHitQueueCap;
+            --m_hitQueueCount;
+            ok = true;
+        }
+        LeaveCriticalSection(&m_lock);
+        return ok;
+    }
+
+    void GatherActiveNameplates(
+        Nameplate::NameplateEntry outEntries[2],
+        GameMemory::Vec3& outLocalPos,
+        bool& outHasLocalPos)
+    {
+        outEntries[0] = Nameplate::NameplateEntry{};
+        outEntries[1] = Nameplate::NameplateEntry{};
+        outLocalPos   = GameMemory::Vec3{};
+        outHasLocalPos = false;
+
+        if (!m_running.load()) return;
+
+        const double now = NowSec();
+        const int localSlot = m_localSlotAtomic.load();
+        const uintptr_t localVeh = m_roster.localPlayerVeh;
+        if (GameMemory::IsValidAddress(localVeh)) {
+            outHasLocalPos = GameMemory::SafeRead<GameMemory::Vec3>(
+                localVeh, GameMemory::VehicleOffsets::Position, outLocalPos);
+        }
+
+        int written = 0;
+        EnterCriticalSection(&m_lock);
+        for (int r = 1; r <= 2 && written < 2; ++r) {
+            const int slot = MapRacerIndexToRemoteSlot(localSlot, r);
+            if (slot < 1 || slot > 3) continue;
+            const RemotePeerRuntime& p = m_peers[slot - 1];
+            const bool active = (p.lastInRaceSec > 0.0) && ((now - p.lastInRaceSec) < 2.50)
+                && (p.racePhase != PHASE_MENU_LOADING) && (p.racePhase != PHASE_LOADING_TRACK);
+            if (!active) continue;
+
+            uintptr_t veh = p.boundVeh;
+            if (!GameMemory::IsValidAddress(veh)) {
+                veh = GetRacerVehicleByIndex(r);
+            }
+            if (!GameMemory::IsValidAddress(veh)) continue;
+
+            GameMemory::Vec3 pos{};
+            if (!GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Position, pos)
+                || !IsFiniteVec3(pos)) {
+                continue;
+            }
+
+            Nameplate::NameplateEntry& e = outEntries[written++];
+            e.slot = slot;
+            if (p.playerName[0] != '\0') {
+                std::memcpy(e.name, p.playerName, Nameplate::kMaxNameLen);
+            } else {
+                std::snprintf(e.name, Nameplate::kMaxNameLen, "Jogador %d", slot);
+            }
+            e.worldPos = pos;
+            e.valid = true;
+        }
+        LeaveCriticalSection(&m_lock);
+    }
+
+    // Chamado em ModMainThread (~16ms): polls de carro escolhido no menu + tecla Tab/F5
     void PollHotkeysAndMenuHeartbeat(const ModConfig& cfg) {
         if (!cfg.mpEnabled || !m_running.load()) return;
+
+        PollLocalCarSelection();
 
         const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         const bool tabDown = !altDown && ((GetAsyncKeyState(VK_TAB) & 0x8000) != 0);
@@ -517,13 +849,53 @@ public:
         const bool skipDown = tabDown || f5Down;
 
         if (skipDown && !m_prevSkipKey) {
-            // Se estiver aguardando um amigo AFK no grid, Tab (ou F5) libera a largada na hora!
             ForceImmediateLaunchFromWait();
         }
         m_prevSkipKey = skipDown;
     }
 
-    // Chamado na main thread dentro de Hooked_UpdatePhysics.
+    // Pre-hook em SyncPhysicsAndWheels (0x0063DDF0):
+    // Move APENAS o NxActor antes do HOT.exe copiar chassis + 4 rodas no mesmo quadro!
+    bool OnPreSyncVehicleAndWheels(uintptr_t veh, float dt, const ModConfig& cfg) {
+        if (!cfg.mpEnabled || !m_running.load() || !GameMemory::IsValidAddress(veh)) {
+            return false;
+        }
+        const double now = NowSec();
+        if (m_roster.localPlayerVeh != 0 && veh == m_roster.localPlayerVeh) {
+            if (m_isHoldingGrid.load() && m_roster.localSpawnValid) {
+                NetCarKinematics holdPose = m_roster.localSpawnPose;
+                holdPose.linVel = {};
+                holdPose.angVel = {};
+                holdPose.realSpeed = 0.0f;
+                holdPose.boosting = 0;
+                DriveNxActorOnly(veh, holdPose, true);
+                return true;
+            }
+            return false;
+        }
+
+        const int remoteSlot = GetRemoteSlotForVehicle(veh);
+        if (remoteSlot >= 1 && remoteSlot <= 3) {
+            const bool holding = m_isHoldingGrid.load();
+            return ApplyRemoteHumanToAvatar(veh, remoteSlot, dt, now, cfg, holding, /*nxActorOnly=*/true);
+        }
+
+        if (m_isHoldingGrid.load()) {
+            const int aiIdx = FindAiRosterIndex(veh);
+            if (aiIdx >= 0 && m_roster.aiSpawnCaptured[aiIdx]) {
+                NetCarKinematics holdPose = m_roster.aiSpawnPose[aiIdx];
+                holdPose.linVel = {};
+                holdPose.angVel = {};
+                holdPose.realSpeed = 0.0f;
+                holdPose.boosting = 0;
+                DriveNxActorOnly(veh, holdPose, true);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Chamado na main thread dentro de Hooked_UpdatePhysics (0x00458580).
     // ZERO syscalls de rede, ZERO escrita em disco/console! Puramente em RAM (< 3 microssegundos).
     bool OnVehiclePhysicsTick(uintptr_t veh, float dt, const ModConfig& cfg, bool& outIsLocalPlayer) {
         outIsLocalPlayer = false;
@@ -535,6 +907,7 @@ public:
         if (!cfg.mpEnabled || !m_running.load()) {
             UpdateRosterVehicle(veh, nativeIsPlayer, now, cfg, false);
             outIsLocalPlayer = (veh == m_roster.localPlayerVeh);
+            m_isHoldingGrid.store(false);
             return false;
         }
 
@@ -546,48 +919,46 @@ public:
             return false;
         }
 
-        int aiIndex = -1;
-        for (int i = 0; i < m_roster.aiCount; ++i) {
-            if (m_roster.aiVehicles[i] == veh) {
-                aiIndex = i;
-                break;
-            }
-        }
-        if (aiIndex < 0) return false;
-
         const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
+        const int racerIdx  = FindRacerIndexForVehicle(veh);
+        const int aiIndex   = FindAiRosterIndex(veh);
+
         int remoteHumanSlot = 0;
-        if (aiIndex == 0) {
-            remoteHumanSlot = (localSlot == 2) ? 1 : 2;
-        } else if (aiIndex == 1) {
-            remoteHumanSlot = (localSlot == 3) ? 1 : 3;
+        if (racerIdx == 1 || racerIdx == 2) {
+            remoteHumanSlot = MapRacerIndexToRemoteSlot(localSlot, racerIdx);
+        } else if (racerIdx < 0 && aiIndex >= 0) {
+            if (aiIndex == 0) remoteHumanSlot = MapRacerIndexToRemoteSlot(localSlot, 1);
+            else if (aiIndex == 1) remoteHumanSlot = MapRacerIndexToRemoteSlot(localSlot, 2);
         }
 
-        // Enquanto a barreira automatica segura a largada esperando todos terminarem o 3-2-1-GO:
         const bool holdingGrid = EvaluateAutoStartBarrier(now, cfg);
+        m_isHoldingGrid.store(holdingGrid);
+
         if (holdingGrid) {
-            // Se o amigo deste slot JA carregou a pista, ja mostra o carro dele alinhado ao nosso lado no grid!
             if (remoteHumanSlot >= 1 && remoteHumanSlot <= 3) {
-                if (ApplyRemoteHumanToAvatar(veh, remoteHumanSlot, dt, now, cfg, true)) {
+                if (ApplyRemoteHumanToAvatar(veh, remoteHumanSlot, dt, now, cfg, true, /*nxActorOnly=*/false)) {
                     return true;
                 }
             }
-            if (m_roster.aiSpawnCaptured[aiIndex]) {
+            if (aiIndex >= 0 && m_roster.aiSpawnCaptured[aiIndex]) {
                 NetCarKinematics holdPose = m_roster.aiSpawnPose[aiIndex];
                 holdPose.linVel    = {};
                 holdPose.angVel    = {};
                 holdPose.realSpeed = 0.0f;
                 holdPose.boosting  = 0;
-                // Usa os bots puros (aiIndex >= 2, ou ultimo bot) para detectar o instante exato do "GO!" nativo!
-                // Apenas UM bot (o ultimo do grid) serve de sonda, para a contagem de quadros consecutivos ser confiavel.
+
                 const bool isProbeBot = (!m_roster.nativeGoReached)
                     && (m_roster.aiCount >= 3) && (aiIndex == (m_roster.aiCount - 1));
                 if (isProbeBot) {
-                    float thr = 0.0f;
-                    GameMemory::SafeRead<float>(veh, GameMemory::VehicleOffsets::SpeedScalar, thr);
-                    if (thr > m_roster.maxBotThrottle) m_roster.maxBotThrottle = thr;
-                    if (HoldAndProbeNativeGo(veh, holdPose, dt, now - m_roster.raceEnterSec, m_roster.goStreakBot, m_roster.maxHoldFwdBot)) {
-                        MarkNativeGo(now, "sonda-bot");
+                    if (IsNativeGoStateActive()) {
+                        MarkNativeGo(now, "estado-nativo-0x8A4");
+                    } else {
+                        float thr = 0.0f;
+                        GameMemory::SafeRead<float>(veh, GameMemory::VehicleOffsets::SpeedScalar, thr);
+                        if (thr > m_roster.maxBotThrottle) m_roster.maxBotThrottle = thr;
+                        if (HoldAndProbeNativeGo(veh, holdPose, dt, now - m_roster.raceEnterSec, m_roster.goStreakBot, m_roster.maxHoldFwdBot)) {
+                            MarkNativeGo(now, "sonda-bot");
+                        }
                     }
                 } else {
                     DriveVehicleKinematics(veh, holdPose, true);
@@ -597,13 +968,16 @@ public:
         }
 
         if (remoteHumanSlot >= 1 && remoteHumanSlot <= 3) {
-            return ApplyRemoteHumanToAvatar(veh, remoteHumanSlot, dt, now, cfg, false);
+            // Apenas atualiza flags logicas/boosting aqui; o NxActor ja foi posicionado em OnPreSyncVehicleAndWheels
+            return UpdateRemoteVisualFlagsOnly(veh, remoteHumanSlot, now);
         }
 
         return false;
     }
 
 private:
+    static constexpr size_t kHitQueueCap = 8;
+
     struct RemotePeerRuntime {
         sockaddr_in      endpoint{};
         bool             hasEndpoint        = false;
@@ -618,7 +992,12 @@ private:
         GameMemory::Vec3 trackOriginP0{};
         NetCarKinematics netCar{};
 
-        // Estado continuo integrado na main thread (sem degraus!)
+        int32_t          selectedCarId      = 0;
+        uint8_t          selectedSkinIdx    = 0;
+        bool             hasCarSelection    = false;
+        char             playerName[Nameplate::kMaxNameLen]{};
+
+        // Estado continuo integrado na main thread
         bool             smoothInit         = false;
         uintptr_t        boundVeh           = 0;
         GameMemory::Vec3 smoothPos{};
@@ -635,13 +1014,16 @@ private:
         uint16_t         raceInstanceId   = 0;
         uint32_t         launchToken      = 0;
         uint16_t         goRemainingMs    = 0;
+        int32_t          selectedCarId    = 0;
+        uint8_t          selectedSkinIdx  = 0;
+        bool             hasCarSelection  = false;
         GameMemory::Vec3 trackOriginP0{};
         NetCarKinematics localCar{};
     };
 
     struct RaceRoster {
         uintptr_t        localPlayerVeh   = 0;
-        GameMemory::Vec3 origTrackP0{};    // Posicao P0 original da pista (antes da troca de grid!)
+        GameMemory::Vec3 origTrackP0{};
         NetCarKinematics localSpawnPose{};
         bool             localSpawnValid  = false;
         double           raceEnterSec     = 0.0;
@@ -669,6 +1051,13 @@ private:
         bool             aiSpawnCaptured[8]{};
     };
 
+    int FindAiRosterIndex(uintptr_t veh) const {
+        for (int i = 0; i < m_roster.aiCount; ++i) {
+            if (m_roster.aiVehicles[i] == veh) return i;
+        }
+        return -1;
+    }
+
     void ResetRoster(double now) {
         const uint16_t nextInst = static_cast<uint16_t>(m_raceCounter.fetch_add(1) + 1);
         m_roster = RaceRoster{};
@@ -676,6 +1065,7 @@ private:
         m_roster.raceEnterSec   = now;
         m_roster.instanceId     = nextInst;
         m_forceSkipBarrier.store(false);
+        m_isHoldingGrid.store(false);
         m_diag.BeginRace(now, nextInst);
 
         EnterCriticalSection(&m_lock);
@@ -683,6 +1073,8 @@ private:
             m_peers[i].smoothInit = false;
             m_peers[i].boundVeh   = 0;
         }
+        m_hitQueueHead = 0;
+        m_hitQueueCount = 0;
         m_outgoing.racePhase      = PHASE_INTRO_COUNTDOWN;
         m_outgoing.raceInstanceId = nextInst;
         m_outgoing.goRemainingMs  = 0;
@@ -753,9 +1145,45 @@ private:
         }
     }
 
+    // Troca deterministica de vaga de largada preservando g_racers[1]=Amigo A e g_racers[2]=Amigo B!
     void LockAndSwapStartingGrid(const ModConfig& cfg, bool mpActive) {
         m_roster.gridLocked = true;
 
+        // Tenta usar o array deterministico de corredores (0x00953C90) primeiro!
+        const uintptr_t racerVeh1 = GetRacerVehicleByIndex(1);
+        const uintptr_t racerVeh2 = GetRacerVehicleByIndex(2);
+        const bool hasDeterministicRacers = GameMemory::IsValidAddress(racerVeh1)
+            && GameMemory::IsValidAddress(racerVeh2);
+
+        if (hasDeterministicRacers) {
+            // Mantem o binding dos carros deterministicos, sem reordenar por posicao fisica!
+            if (!mpActive || !cfg.mpAutoGridSwap || m_roster.gridSwapped) return;
+            const int idx1 = FindAiRosterIndex(racerVeh1);
+            const int idx2 = FindAiRosterIndex(racerVeh2);
+            const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
+            if (localSlot == 2 && idx1 >= 0 && m_roster.aiSpawnCaptured[idx1]) {
+                const NetCarKinematics p0Pose = m_roster.localSpawnPose;
+                const NetCarKinematics g1Pose = m_roster.aiSpawnPose[idx1];
+                DriveVehicleKinematics(m_roster.localPlayerVeh, g1Pose, true);
+                DriveVehicleKinematics(m_roster.aiVehicles[idx1], p0Pose, true);
+                m_roster.localSpawnPose    = g1Pose;
+                m_roster.aiSpawnPose[idx1] = p0Pose;
+                m_roster.gridSwapped       = true;
+            } else if (localSlot == 3 && idx2 >= 0 && m_roster.aiSpawnCaptured[idx2]) {
+                const NetCarKinematics p0Pose = m_roster.localSpawnPose;
+                const NetCarKinematics g2Pose = m_roster.aiSpawnPose[idx2];
+                DriveVehicleKinematics(m_roster.localPlayerVeh, g2Pose, true);
+                DriveVehicleKinematics(m_roster.aiVehicles[idx2], p0Pose, true);
+                m_roster.localSpawnPose    = g2Pose;
+                m_roster.aiSpawnPose[idx2] = p0Pose;
+                m_roster.gridSwapped       = true;
+            } else {
+                m_roster.gridSwapped = true;
+            }
+            return;
+        }
+
+        // Fallback legado caso 0x00953C90 nao esteja preenchido
         const GameMemory::Vec3 p0  = m_roster.origTrackP0;
         const GameMemory::Vec3 fwd = NormalizeVec3(m_roster.localSpawnPose.forward, { 0.0f, 0.0f, 1.0f });
         const GameMemory::Vec3 rgt = NormalizeVec3(m_roster.localSpawnPose.right,   { 1.0f, 0.0f, 0.0f });
@@ -797,7 +1225,6 @@ private:
         }
 
         if (!mpActive || !cfg.mpAutoGridSwap || m_roster.gridSwapped) return;
-
         const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
         if (localSlot == 2 && m_roster.aiCount >= 1 && m_roster.aiSpawnCaptured[0]) {
             const NetCarKinematics p0Pose = m_roster.localSpawnPose;
@@ -835,20 +1262,18 @@ private:
     void ReleaseBarrier(double now, const char* reason) {
         if (m_roster.barrierReleased) return;
         m_roster.barrierReleased = true;
+        m_isHoldingGrid.store(false);
+        ResetNativeRaceTimer();
         const double waited = (m_roster.nativeGoSec > 0.0) ? (now - m_roster.nativeGoSec) : 0.0;
         m_diag.SetProbe(m_roster.maxHoldFwdBot, m_roster.maxBotThrottle);
         m_diag.SetRelease(waited, reason);
-        m_diag.AddEvent(now, "LIBERADO: %s (esperou %.1fs apos o GO)", reason, waited);
+        m_diag.AddEvent(now, "LIBERADO: %s (esperou %.1fs apos o GO; cronometro zerado)", reason, waited);
     }
 
-    // Barreira 100% Automatica de Largada Simultanea:
-    //   - Se nenhum amigo estiver online na sala -> retorna false (corrida solo imediata!).
-    //   - Se 1 ou 2 amigos estiverem online na sala -> quem carregar a pista primeiro fica
-    //     alinhado no grid automaticamente ate TODOS os amigos online carregarem a pista,
-    //     e entao todos largam juntos no mesmo instante (sem precisar apertar F4 ou F5)!
     bool EvaluateAutoStartBarrier(double now, const ModConfig& cfg) {
         if (!cfg.mpAutoSyncStart || m_roster.barrierReleased || !m_roster.localSpawnValid) {
             m_roster.barrierReleased = true;
+            m_isHoldingGrid.store(false);
             return false;
         }
 
@@ -861,6 +1286,11 @@ private:
             }
         }
 
+        // Checagem exata do estado nativo do GO! (0x0095A090 + 0x08A4 >= 2)
+        if (!m_roster.nativeGoReached && IsNativeGoStateActive()) {
+            MarkNativeGo(now, "estado-nativo-0x8A4");
+        }
+
         const double elapsedSinceEnter = now - m_roster.raceEnterSec;
         if (!m_roster.nativeGoReached && elapsedSinceEnter >= 13.5) {
             MarkNativeGo(now, "tempo-limite-13.5s");
@@ -868,7 +1298,6 @@ private:
 
         const double maxWaitAfterGo = std::max(5.0, std::min(static_cast<double>(cfg.mpAutoStartMaxWaitSec), 45.0));
 
-        // Se ja estamos na contagem final curta (~0.55s, PHASE_COUNTDOWN_GO):
         if (m_roster.goReleaseAtSec > 0.0) {
             if (now >= m_roster.goReleaseAtSec) {
                 ReleaseBarrier(now, "largada simultanea");
@@ -878,9 +1307,8 @@ private:
         }
 
         int  onlineFriends          = 0;
-        int  menuFriends            = 0;
-        int  relevantFriends        = 0; // amigos que JA estao no caminho da mesma corrida
-        int  readyFriends           = 0; // ... e que ja terminaram o 3-2-1-GO e esperam no grid
+        int  relevantFriends        = 0;
+        int  readyFriends           = 0;
         int  loadingFriends         = 0;
         int  introFriends           = 0;
         bool anyFriendAlreadyRacing = false;
@@ -894,7 +1322,7 @@ private:
             if ((i + 1) == localSlot) continue;
             const RemotePeerRuntime& p = m_peers[i];
             if (p.lastRecvSec <= 0.0 || (now - p.lastRecvSec) > 3.5) {
-                continue; // Nao esta online agora
+                continue;
             }
             ++onlineFriends;
 
@@ -925,31 +1353,25 @@ private:
                     if (sameTrack) anyFriendAlreadyRacing = true;
                     break;
                 default:
-                    ++menuFriends; // parado no menu: NAO segura a largada dos outros
                     break;
             }
         }
         LeaveCriticalSection(&m_lock);
 
-        // Solo (ninguem online na sala): libera direto, sem segurar nem tocar bipe!
         if (onlineFriends == 0) {
             ReleaseBarrier(now, "sem amigos online (solo)");
             return false;
         }
 
-        // Entrando atrasado numa corrida que ja largou: libera assim que terminar o proprio 3-2-1-GO!
         if (anyFriendAlreadyRacing && m_roster.nativeGoReached) {
             ReleaseBarrier(now, "corrida dos amigos ja em andamento");
             return false;
         }
 
-        // Enquanto o NOSSO proprio 3-2-1-GO nativo nao terminou, mantemos os carros no grid
-        // e avisamos os amigos via PHASE_INTRO_COUNTDOWN que ja estamos na pista!
         if (!m_roster.nativeGoReached) {
             return true;
         }
 
-        // Outro PC ja disparou a contagem simultanea: sincroniza no mesmo milissegundo!
         if (remoteGoToken != 0 && remoteGoRemMs > 0) {
             m_roster.activeLaunchTok = remoteGoToken;
             m_roster.goReleaseAtSec  = now + (static_cast<double>(remoteGoRemMs) * 0.001);
@@ -960,7 +1382,6 @@ private:
 
         const double elapsedAfterGo = (m_roster.nativeGoSec > 0.0) ? (now - m_roster.nativeGoSec) : 0.0;
 
-        // Amigos online, mas todos so no menu: breve carencia (podem estar escolhendo a pista) e libera.
         if (relevantFriends == 0) {
             const double grace = std::max(0.0, static_cast<double>(cfg.mpMenuGraceSec));
             if (elapsedAfterGo >= grace) {
@@ -977,7 +1398,6 @@ private:
                             relevantFriends - readyFriends, loadingFriends, introFriends);
         }
 
-        // TODOS os amigos a caminho ja terminaram o 3-2-1-GO na mesma pista? Larga todo mundo junto!
         if (readyFriends >= relevantFriends) {
             if (m_roster.allReadySinceSec == 0.0) {
                 m_roster.allReadySinceSec = now;
@@ -993,12 +1413,11 @@ private:
             m_roster.allReadySinceSec = 0.0;
         }
 
-        // Timeout de seguranca depois do nosso GO (maior se o amigo esta carregando / na intro da mesma pista):
         double timeout = maxWaitAfterGo;
         if (loadingFriends > 0) {
             timeout = std::max(timeout, std::min(static_cast<double>(cfg.mpLoadingMaxWaitSec), 60.0));
         } else if (introFriends > 0) {
-            timeout = std::max(timeout, 18.0);
+            timeout = std::max(timeout, 22.0);
         }
         if (elapsedAfterGo >= timeout) {
             m_roster.activeLaunchTok = ++m_launchTokenGen;
@@ -1014,6 +1433,7 @@ private:
     void HandleLocalPlayerOnMainThread(uintptr_t playerVeh, float dt, double now, const ModConfig& cfg) {
         m_diag.OnPlayerFrame(now);
         const bool holding = EvaluateAutoStartBarrier(now, cfg);
+        m_isHoldingGrid.store(holding);
 
         if (holding && m_roster.localSpawnValid) {
             NetCarKinematics holdPose = m_roster.localSpawnPose;
@@ -1021,11 +1441,8 @@ private:
             holdPose.angVel    = {};
             holdPose.realSpeed = 0.0f;
             holdPose.boosting  = 0;
-            if (!m_roster.nativeGoReached) {
-                // A sonda do jogador so vale quando nao ha bots suficientes (o jogador pode estar acelerando na contagem).
-                if (m_roster.aiCount >= 3) {
-                    DriveVehicleKinematics(playerVeh, holdPose, true);
-                } else if (HoldAndProbeNativeGo(playerVeh, holdPose, dt, now - m_roster.raceEnterSec, m_roster.goStreakLocal, m_roster.maxHoldFwdLocal)) {
+            if (!m_roster.nativeGoReached && m_roster.aiCount < 3) {
+                if (HoldAndProbeNativeGo(playerVeh, holdPose, dt, now - m_roster.raceEnterSec, m_roster.goStreakLocal, m_roster.maxHoldFwdLocal)) {
                     MarkNativeGo(now, "sonda-jogador");
                 }
             } else {
@@ -1050,7 +1467,6 @@ private:
             }
         }
 
-        // Copia ultraleve em memoria (sem syscalls!) para a NetThread enviar em background
         EnterCriticalSection(&m_lock);
         m_outgoing.lastRaceFrameSec = now;
         m_outgoing.racePhase        = static_cast<uint8_t>(phase);
@@ -1062,7 +1478,41 @@ private:
         LeaveCriticalSection(&m_lock);
     }
 
-    bool ApplyRemoteHumanToAvatar(uintptr_t avatarVeh, int remoteSlot, float dt, double now, const ModConfig& cfg, bool forceHardSnap) {
+    bool UpdateRemoteVisualFlagsOnly(uintptr_t avatarVeh, int remoteSlot, double now) {
+        if (remoteSlot < 1 || remoteSlot > 3) return false;
+        const int idx = remoteSlot - 1;
+
+        EnterCriticalSection(&m_lock);
+        const RemotePeerRuntime& peer = m_peers[idx];
+        const bool sameTrack = (!m_roster.localSpawnValid)
+            || (!IsFiniteVec3(peer.trackOriginP0))
+            || (DistSqVec3(peer.trackOriginP0, m_roster.origTrackP0) < (45.0f * 45.0f));
+        const bool active = (peer.racePhase != PHASE_MENU_LOADING)
+            && (peer.racePhase != PHASE_LOADING_TRACK)
+            && sameTrack
+            && peer.netCar.valid
+            && (peer.lastInRaceSec > 0.0)
+            && ((now - peer.lastInRaceSec) < 1.80);
+        const uint8_t boosting = peer.netCar.boosting;
+        const float rSpd = peer.netCar.realSpeed;
+        LeaveCriticalSection(&m_lock);
+
+        if (!active) return false;
+        GameMemory::SafeWrite<float>(avatarVeh, GameMemory::VehicleOffsets::RealSpeed, rSpd);
+        GameMemory::SafeWrite<float>(avatarVeh, GameMemory::VehicleOffsets::SpeedScalar, (rSpd > 2.5f) ? 1.0f : 0.0f);
+        GameMemory::SafeWrite<uint8_t>(avatarVeh, GameMemory::VehicleOffsets::SuperchargeActive, boosting);
+        return true;
+    }
+
+    bool ApplyRemoteHumanToAvatar(
+        uintptr_t avatarVeh,
+        int remoteSlot,
+        float dt,
+        double now,
+        const ModConfig& cfg,
+        bool forceHardSnap,
+        bool nxActorOnly)
+    {
         if (remoteSlot < 1 || remoteSlot > 3) return false;
         const int idx = remoteSlot - 1;
 
@@ -1084,13 +1534,27 @@ private:
         }
 
         const NetCarKinematics target = peer.netCar;
-        const double packetAge = std::min(0.12, std::max(0.0, now - peer.lastInRaceSec));
+        const double rawAge = std::max(0.0, now - peer.lastInRaceSec);
+        const double packetAge = std::min(0.35, rawAge);
         if (dt <= 0.0f || dt > 0.15f) dt = 0.016667f;
 
+        // Amortecimento exponencial durante buracos de Wi-Fi/Radmin (> 80 ms):
+        // evita que o carro remoto "decole" em linha reta e volte dando soco!
+        const float damp = (packetAge > 0.08)
+            ? static_cast<float>(std::exp(-4.5 * (packetAge - 0.08)))
+            : 1.0f;
+        const float effectiveDt = static_cast<float>(std::min(packetAge, 0.08))
+            + static_cast<float>(std::max(0.0, packetAge - 0.08)) * damp;
+
+        const GameMemory::Vec3 extVel{
+            target.linVel.x * damp,
+            target.linVel.y * damp,
+            target.linVel.z * damp
+        };
         const GameMemory::Vec3 targetPos{
-            target.pos.x + target.linVel.x * static_cast<float>(packetAge),
-            target.pos.y + target.linVel.y * static_cast<float>(packetAge),
-            target.pos.z + target.linVel.z * static_cast<float>(packetAge)
+            target.pos.x + target.linVel.x * effectiveDt,
+            target.pos.y + target.linVel.y * effectiveDt,
+            target.pos.z + target.linVel.z * effectiveDt
         };
 
         bool doSnap = forceHardSnap;
@@ -1098,37 +1562,40 @@ private:
             peer.smoothInit  = true;
             peer.boundVeh    = avatarVeh;
             peer.smoothPos   = targetPos;
-            peer.smoothVel   = target.linVel;
+            peer.smoothVel   = extVel;
             peer.smoothQuat  = NormalizeQuat(target.quat);
             peer.smoothRight = target.right;
             peer.smoothUp    = target.up;
             peer.smoothFwd   = target.forward;
             doSnap           = true;
         } else {
-            // 1) Integracao inercial continua a cada quadro (movimento 100% liso a 60/144 FPS!)
             peer.smoothPos.x += peer.smoothVel.x * dt;
             peer.smoothPos.y += peer.smoothVel.y * dt;
             peer.smoothPos.z += peer.smoothVel.z * dt;
 
             const float errSq = DistSqVec3(targetPos, peer.smoothPos);
-            if (errSq > (16.0f * 16.0f) || forceHardSnap) {
+            if (errSq > (8.0f * 8.0f) || forceHardSnap) {
                 peer.smoothPos   = targetPos;
-                peer.smoothVel   = target.linVel;
+                peer.smoothVel   = extVel;
                 peer.smoothQuat  = NormalizeQuat(target.quat);
                 peer.smoothRight = target.right;
                 peer.smoothUp    = target.up;
                 peer.smoothFwd   = target.forward;
                 doSnap           = true;
             } else {
-                // 2) Convergencia suave criticamente amortecida (zero recuo brusco em picos de ping!)
-                const float posAlpha = 1.0f - std::exp(-10.5f * dt);
+                const float posAlpha = 1.0f - std::exp(-12.0f * dt);
                 const float velAlpha = 1.0f - std::exp(-18.0f * dt);
                 const float rotAlpha = 1.0f - std::exp(-std::max(10.0f, std::min(cfg.mpSmoothingRate, 45.0f)) * dt);
 
+                const GameMemory::Vec3 corr = ClampVec3Magnitude({
+                    (targetPos.x - peer.smoothPos.x) * 6.5f,
+                    (targetPos.y - peer.smoothPos.y) * 6.5f,
+                    (targetPos.z - peer.smoothPos.z) * 6.5f
+                }, 10.0f);
                 const GameMemory::Vec3 desiredVel{
-                    target.linVel.x + (targetPos.x - peer.smoothPos.x) * 6.5f,
-                    target.linVel.y + (targetPos.y - peer.smoothPos.y) * 6.5f,
-                    target.linVel.z + (targetPos.z - peer.smoothPos.z) * 6.5f
+                    extVel.x + corr.x,
+                    extVel.y + corr.y,
+                    extVel.z + corr.z
                 };
                 peer.smoothVel  = LerpVec3(peer.smoothVel, desiredVel, velAlpha);
                 peer.smoothPos  = LerpVec3(peer.smoothPos, targetPos, posAlpha);
@@ -1158,7 +1625,11 @@ private:
         renderKin.forward = peer.smoothFwd;
         LeaveCriticalSection(&m_lock);
 
-        DriveVehicleKinematics(avatarVeh, renderKin, doSnap);
+        if (nxActorOnly) {
+            DriveNxActorOnly(avatarVeh, renderKin, doSnap, 10.0f);
+        } else {
+            DriveVehicleKinematics(avatarVeh, renderKin, doSnap);
+        }
         return true;
     }
 
@@ -1200,6 +1671,7 @@ private:
 
         EnterCriticalSection(&m_lock);
         m_localSlot          = clampedSlot;
+        m_localSlotAtomic.store(clampedSlot);
         m_audioAlertsEnabled = cfg.mpAudioAlerts;
         m_autoBroadcast      = cfg.mpAutoDiscovery;
         m_defaultPort        = defPort;
@@ -1212,7 +1684,7 @@ private:
         LeaveCriticalSection(&m_lock);
     }
 
-    void FillKnownPeersLocked(NetPacketV3& pkt, double now) {
+    void FillKnownPeersLocked(NetPacketV5& pkt, double now) {
         for (int i = 0; i < 3; ++i) {
             pkt.knownPeers[i].slot = static_cast<uint8_t>(i + 1);
             if (m_peers[i].hasEndpoint && m_peers[i].lastRecvSec > 0.0 && (now - m_peers[i].lastRecvSec) < 15.0) {
@@ -1269,7 +1741,6 @@ private:
             } else if (ev == ALERT_WAITING_GRID) {
                 Beep(520, 60);
             } else if (ev == ALERT_AUTO_GO) {
-                // Disparo curto e sincronizado (~0.55s): BEEP -> JÁ!
                 Beep(660, 110);
                 Sleep(330);
                 if (!self->m_running.load()) break;
@@ -1287,8 +1758,7 @@ private:
         return 0;
     }
 
-    // Thread 100% dedicada de Rede (Envio 60Hz + Recebimento + Descoberta Radmin/LAN):
-    // NUNCA trava a thread de renderizacao ou fisica do jogo!
+    // Thread 100% dedicada de Rede (Envio 100 Hz em corrida / 15 Hz no menu):
     void NetAsyncLoop() {
         double lastRaceSendSec  = 0.0;
         double lastMenuSendSec  = 0.0;
@@ -1305,12 +1775,12 @@ private:
             FD_SET(m_sock, &readSet);
             timeval tv{};
             tv.tv_sec  = 0;
-            tv.tv_usec = 4000; // Acorda instantaneamente quando chega pacote, ou a cada 4ms
+            tv.tv_usec = 2000; // Acorda instantaneamente ou a cada 2 ms (suporte liso a 100 Hz!)
 
             const int ready = select(0, &readSet, nullptr, nullptr, &tv);
             if (ready > 0) {
-                for (int burst = 0; burst < 48; ++burst) {
-                    NetPacketV3 pkt{};
+                for (int burst = 0; burst < 64; ++burst) {
+                    NetPacketV5 pkt{};
                     sockaddr_in senderAddr{};
                     int senderLen = sizeof(senderAddr);
                     const int got = recvfrom(
@@ -1323,7 +1793,6 @@ private:
                     );
                     if (got == SOCKET_ERROR) {
                         if (WSAGetLastError() == WSAEMSGSIZE) {
-                            // Pacote maior que o v4 (ex.: v2 de 432 bytes): amigo com versao antiga!
                             if (pkt.magic == kNetMagic && pkt.version != kNetVersion) {
                                 m_diag.OnBadVersion(pkt.version);
                             }
@@ -1332,7 +1801,7 @@ private:
                         break;
                     }
                     if (got <= 0) break;
-                    if (got != sizeof(NetPacketV3)) {
+                    if (got != sizeof(NetPacketV5)) {
                         if (got >= 5 && pkt.magic == kNetMagic && pkt.version != kNetVersion) {
                             m_diag.OnBadVersion(pkt.version);
                         }
@@ -1349,9 +1818,8 @@ private:
                 }
             }
 
-            // Envio assincrono de estado (60 Hz em corrida / 5 Hz no menu) + Descoberta Radmin sempre ativa!
             const double now = NowSec();
-            NetPacketV3 outPkt{};
+            NetPacketV5 outPkt{};
             std::vector<sockaddr_in> unicastTargets;
             bool inRaceNow       = false;
             bool autoBcastConfig = false;
@@ -1365,8 +1833,8 @@ private:
             inRaceNow            = (m_outgoing.lastRaceFrameSec > 0.0) && ((now - m_outgoing.lastRaceFrameSec) < 0.35);
 
             const bool dueSend = inRaceNow
-                ? ((now - lastRaceSendSec) >= 0.0155)  // ~64 Hz liso em corrida
-                : ((now - lastMenuSendSec) >= 0.2000); // 5 Hz no menu/loading para conexao instantanea
+                ? ((now - lastRaceSendSec) >= 0.0098)  // ~100 Hz em corrida
+                : ((now - lastMenuSendSec) >= 0.0660); // ~15 Hz no menu/loading
 
             const double loadSince = m_loadingSinceSec.load();
             const bool loadingNow = !inRaceNow && loadSince > 0.0 && (now - loadSince) < 30.0
@@ -1378,17 +1846,26 @@ private:
                 if (inRaceNow) lastRaceSendSec = now;
                 else           lastMenuSendSec = now;
 
-                outPkt.magic          = kNetMagic;
-                outPkt.version        = kNetVersion;
-                outPkt.originSlot     = static_cast<uint8_t>(localSlot);
-                outPkt.racePhase      = inRaceNow ? m_outgoing.racePhase : idlePhase;
-                outPkt.flags          = inRaceNow ? PKT_FLAG_IN_RACE : 0;
-                outPkt.seq            = ++m_sendSeq;
-                outPkt.launchToken    = inRaceNow ? m_outgoing.launchToken : 0;
-                outPkt.goRemainingMs  = inRaceNow ? m_outgoing.goRemainingMs : 0;
-                outPkt.raceInstanceId = m_outgoing.raceInstanceId;
-                outPkt.trackOriginP0  = m_outgoing.trackOriginP0;
-                outPkt.playerCar      = inRaceNow ? m_outgoing.localCar : NetCarKinematics{};
+                outPkt.magic           = kNetMagic;
+                outPkt.version         = kNetVersion;
+                outPkt.originSlot      = static_cast<uint8_t>(localSlot);
+                outPkt.racePhase       = inRaceNow ? m_outgoing.racePhase : idlePhase;
+                outPkt.flags           = inRaceNow ? PKT_FLAG_IN_RACE : 0;
+                outPkt.seq             = ++m_sendSeq;
+                outPkt.launchToken     = inRaceNow ? m_outgoing.launchToken : 0;
+                outPkt.goRemainingMs   = inRaceNow ? m_outgoing.goRemainingMs : 0;
+                outPkt.raceInstanceId  = m_outgoing.raceInstanceId;
+                outPkt.trackOriginP0   = m_outgoing.trackOriginP0;
+                outPkt.playerCar       = inRaceNow ? m_outgoing.localCar : NetCarKinematics{};
+                outPkt.selectedCarId   = m_outgoing.selectedCarId;
+                outPkt.selectedSkinIdx = m_outgoing.selectedSkinIdx;
+                outPkt.carMetaFlags    = m_outgoing.hasCarSelection ? CAR_META_VALID : 0;
+                outPkt.carMetaReserved = 0;
+                std::memcpy(outPkt.playerName, m_localPlayerName, Nameplate::kMaxNameLen);
+
+                if (now <= m_outgoingHitUntilSec && m_outgoingHit.hitSeq != 0) {
+                    outPkt.weaponHit = m_outgoingHit;
+                }
 
                 FillKnownPeersLocked(outPkt, now);
 
@@ -1418,8 +1895,6 @@ private:
                        reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
             }
 
-            // Continua anunciando na sub-rede do Radmin VPN (26.255.255.255) tanto no Menu quanto na Corrida
-            // enquanto ainda faltarem amigos na sala (< 2 amigos conectados), a cada 600ms!
             if (autoBcastConfig && connectedCount < 2 && (now - lastDiscoverySec) >= 0.60) {
                 lastDiscoverySec = now;
                 RefreshBroadcastInterfaces(now);
@@ -1436,7 +1911,7 @@ private:
         }
     }
 
-    void ProcessIncomingPacket(const NetPacketV3& pkt, const sockaddr_in& senderAddr) {
+    void ProcessIncomingPacket(const NetPacketV5& pkt, const sockaddr_in& senderAddr) {
         const double now = NowSec();
         bool newlyConnected = false;
         sockaddr_in relayTarget{};
@@ -1479,12 +1954,44 @@ private:
         peer.goRemainingMs  = pkt.goRemainingMs;
         peer.trackOriginP0  = pkt.trackOriginP0;
 
+        if ((pkt.carMetaFlags & CAR_META_VALID) != 0
+            && pkt.selectedCarId >= kMinCarDefId && pkt.selectedCarId <= kMaxCarDefId) {
+            peer.selectedCarId   = pkt.selectedCarId;
+            peer.selectedSkinIdx = static_cast<uint8_t>(std::min<int>(pkt.selectedSkinIdx, 3));
+            peer.hasCarSelection = true;
+        }
+
+        if (pkt.playerName[0] != '\0') {
+            char safeName[Nameplate::kMaxNameLen]{};
+            char rawCopy[Nameplate::kMaxNameLen]{};
+            std::memcpy(rawCopy, pkt.playerName, Nameplate::kMaxNameLen);
+            rawCopy[Nameplate::kMaxNameLen - 1] = '\0';
+            Nameplate::SanitizeName(rawCopy, safeName, pkt.originSlot);
+            std::memcpy(peer.playerName, safeName, Nameplate::kMaxNameLen);
+        }
+
         if ((pkt.flags & PKT_FLAG_IN_RACE) != 0 && pkt.playerCar.valid && IsFiniteVec3(pkt.playerCar.pos)) {
             peer.lastInRaceSec = now;
             peer.netCar        = pkt.playerCar;
         }
 
-        // Todos os 3 PCs compartilham e aprendem endpoints diretos automaticamente (Full Mesh P2P!)
+        // Evento de arma/poderzinho PvP destinado ao jogador local (com deduplicacao por hitSeq)
+        if (pkt.weaponHit.hitSeq != 0
+            && pkt.weaponHit.targetSlot == static_cast<uint8_t>(localSlot)
+            && pkt.weaponHit.attackerSlot >= 1 && pkt.weaponHit.attackerSlot <= 3
+            && pkt.weaponHit.attackerSlot != static_cast<uint8_t>(localSlot)) {
+            const int atkIdx = static_cast<int>(pkt.weaponHit.attackerSlot) - 1;
+            const int32_t diff = static_cast<int32_t>(pkt.weaponHit.hitSeq - m_lastAppliedHitSeq[atkIdx]);
+            if (m_lastAppliedHitSeq[atkIdx] == 0 || diff > 0) {
+                m_lastAppliedHitSeq[atkIdx] = pkt.weaponHit.hitSeq;
+                if (m_hitQueueCount < kHitQueueCap) {
+                    const size_t tail = (m_hitQueueHead + m_hitQueueCount) % kHitQueueCap;
+                    m_hitQueue[tail] = pkt.weaponHit;
+                    ++m_hitQueueCount;
+                }
+            }
+        }
+
         for (int k = 0; k < 3; ++k) {
             const auto& kp = pkt.knownPeers[k];
             if (!kp.active || kp.slot < 1 || kp.slot > 3 || kp.slot == static_cast<uint8_t>(localSlot)) continue;
@@ -1497,7 +2004,6 @@ private:
             }
         }
 
-        // Relay inteligente: o Slot 1 encaminha entre J2 e J3 caso algum firewall bloqueie P2P direto
         if (localSlot == 1 && !isRelayed) {
             const int otherSlot = (pkt.originSlot == 2) ? 3 : 2;
             const int otherIdx  = otherSlot - 1;
@@ -1510,7 +2016,7 @@ private:
         LeaveCriticalSection(&m_lock);
 
         if (shouldRelay && m_sock != INVALID_SOCKET) {
-            NetPacketV3 relayed = pkt;
+            NetPacketV5 relayed = pkt;
             relayed.flags |= PKT_FLAG_RELAYED;
             sendto(m_sock, reinterpret_cast<const char*>(&relayed), sizeof(relayed), 0,
                    reinterpret_cast<const sockaddr*>(&relayTarget), sizeof(relayTarget));
@@ -1530,8 +2036,10 @@ private:
     uint16_t                   m_boundPort          = 0;
     uint16_t                   m_defaultPort        = 27888;
     int                        m_localSlot          = 1;
+    std::atomic<int>           m_localSlotAtomic{ 1 };
     bool                       m_audioAlertsEnabled = true;
     bool                       m_autoBroadcast      = true;
+    char                       m_localPlayerName[Nameplate::kMaxNameLen]{};
 
     std::vector<sockaddr_in>   m_staticTargets;
     std::vector<uint32_t>      m_cachedBcastIps;
@@ -1541,10 +2049,19 @@ private:
     OutgoingStateBuffer        m_outgoing{};
     RaceRoster                 m_roster{};
 
+    uint32_t                   m_outgoingHitSeq      = 0;
+    NetWeaponHitEvent          m_outgoingHit{};
+    double                     m_outgoingHitUntilSec = 0.0;
+    uint32_t                   m_lastAppliedHitSeq[3]{};
+    NetWeaponHitEvent          m_hitQueue[kHitQueueCap]{};
+    size_t                     m_hitQueueHead        = 0;
+    size_t                     m_hitQueueCount       = 0;
+
     uint32_t                   m_sendSeq            = 0;
     std::atomic<uint32_t>      m_raceCounter{ 0 };
     std::atomic<uint32_t>      m_launchTokenGen{ 1 };
     std::atomic<bool>          m_forceSkipBarrier{ false };
+    std::atomic<bool>          m_isHoldingGrid{ false };
     std::atomic<bool>          m_pendingTrackReload{ false };
     std::atomic<double>        m_loadingSinceSec{ 0.0 };
     Diag::Collector            m_diag;
