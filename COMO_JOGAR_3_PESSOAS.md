@@ -1,6 +1,6 @@
 # Como Jogar de 3 Pessoas (Cada Um na Sua Tela / Seu Próprio PC)
 
-O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem tela dividida para 3 pessoas. Com o **`BeatThatMod v3.0` (`BeatThatNet Async 64 Hz`)**, cada um dos **3 jogadores** roda o jogo no **seu próprio computador em tela cheia individual (1080p)** a 60+ FPS lisos, com conexão e largada simultânea 100% automáticas.
+O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem tela dividida para 3 pessoas. Com o **`BeatThatMod v3.1` (`BeatThatNet v4 Async 64 Hz`)**, cada um dos **3 jogadores** roda o jogo no **seu próprio computador em tela cheia individual (1080p)** a 60+ FPS lisos, com conexão e largada simultânea 100% automáticas e relatório automático de diagnóstico pós-corrida (`scripts\BeatThatMod_diag.txt`).
 
 ---
 

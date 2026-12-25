@@ -124,7 +124,7 @@ O QUE VEM NESTE PACOTE:
   - Nova IA dos Bots: tracado ideal, quebra atalhos e nao freia na frente
   - Modo Atributos Maximos (F10 liga/desliga ao vivo)
   - Desbloqueio Total Automatico: 781 Rodas de Fogo + Todos os Carros e Pistas
-  - Multiplayer Online 3 Jogadores v3.0 (Zero-Lag Async 64 Hz + Largada Automatica!)
+  - Multiplayer Online 3 Jogadores v3.1 (Zero-Lag Async 64 Hz + Largada Automatica + Diagnostico Pos-Corrida!)
 
 COMO INSTALAR (1 MINUTO):
   1. Extraia TODO o conteudo deste ZIP diretamente dentro da pasta Bin
@@ -167,15 +167,15 @@ $quickScripts = Join-Path $quickStage "scripts"
 New-Item -ItemType Directory -Path $quickScripts -Force | Out-Null
 Copy-Item -Force $AsiPath (Join-Path $quickScripts "BeatThatMod.asi")
 $quickReadme = @"
-ATUALIZACAO RAPIDA v3.0 - ZERO-LAG + LARGADA AUTOMATICA SIMULTANEA + 781 RODAS DE FOGO
+ATUALIZACAO RAPIDA v3.1 - ZERO-LAG + LARGADA AUTOMATICA INTELIGENTE + DIAGNOSTICO + 781 RODAS DE FOGO
 
-IMPORTANTE: Todos os 3 jogadores (Host + Amigo 1 + Amigo 2) devem estar na v3.0!
+IMPORTANTE: Todos os 3 jogadores (Host + Amigo 1 + Amigo 2) devem estar na v3.1 (protocolo BeatThatNet v4)!
 
 Para quem JA instalou o pacote completo anteriormente:
 1. Feche o jogo (HOT.exe).
 2. Extraia a pasta 'scripts' deste ZIP dentro da pasta 'Hot Wheels\Bin\' e confirme substituir o BeatThatMod.asi.
-   (Isso NAO altera o seu PlayerSlot=2 ou PlayerSlot=3 no BeatThatMod.ini e ja desativa automaticamente o console de debug antigo para rodar a 60+ FPS liso!)
-3. Abra o jogo: conexao no Radmin VPN, largada simultanea (sem precisar de F4/F5) e 781 Rodas de Fogo funcionam 100% automaticamente!
+   (Isso NAO altera o seu PlayerSlot=2 ou PlayerSlot=3 no BeatThatMod.ini e mantem o console de debug desativado para rodar a 60+ FPS liso!)
+3. Abra o jogo: conexao automatica no Radmin VPN, deteccao automatica de amigo carregando a pista, largada simultanea (sem precisar de F4/F5), relatorio pos-corrida em scripts\BeatThatMod_diag.txt e 781 Rodas de Fogo funcionam 100% automaticamente!
 "@
 Set-Content -Path (Join-Path $quickStage "LEIA-ME_ATUALIZACAO_V3.txt") -Value $quickReadme -Encoding UTF8
 $quickZip = Join-Path $DistDir "Atualizacao_Rapida_Desbloqueio_781.zip"

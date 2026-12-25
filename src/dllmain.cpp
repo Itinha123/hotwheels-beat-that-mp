@@ -18,6 +18,7 @@
 namespace {
 
 HMODULE                        g_module           = nullptr;
+std::string                    g_diagPath;
 HANDLE                         g_thread           = nullptr;
 std::atomic<bool>              g_running{ false };
 bool                           g_consoleAllocated = false;
@@ -629,7 +630,7 @@ void OpenDebugConsole() {
         FILE* fpErr = nullptr;
         freopen_s(&fpOut, "CONOUT$", "w", stdout);
         freopen_s(&fpErr, "CONOUT$", "w", stderr);
-        SetConsoleTitleA("BeatThatMod v3.0 (Win32-x86) - Zero-Lag Async MP 3P + Auto-Sync Start + 781 Flames");
+        SetConsoleTitleA("BeatThatMod v3.1 (Win32-x86) - Zero-Lag Async MP 3P + Auto-Sync Start + 781 Flames");
     }
 }
 
@@ -751,8 +752,25 @@ void ShutdownHooks() {
     g_minHookInit = false;
 }
 
+void AppendDiagReport(const std::string& text) {
+    if (g_diagPath.empty() || text.empty()) return;
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_diagPath.c_str(), "a") == 0 && f) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fclose(f);
+    }
+}
+
+void DrainDiagReports(const ModConfig& cfg) {
+    std::string report;
+    while (g_multiplayer.Diagnostics().TakeReport(report, cfg.mpPlayerSlot)) {
+        AppendDiagReport(report);
+    }
+}
+
 DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
     const std::string dllDir = GetDirOfDll(g_module);
+    g_diagPath = dllDir + "BeatThatMod_diag.txt";
     g_config.SetPath(dllDir + "BeatThatMod.ini");
     g_config.Load();
 
@@ -768,7 +786,7 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
     if (g_config.Get().enableDebugConsole) {
         OpenDebugConsole();
         std::printf("============================================================\n");
-        std::printf("  BeatThatMod v3.0 (Win32-x86) - ZERO-LAG MP 3P + AUTO-START\n");
+        std::printf("  BeatThatMod v3.1 (Win32-x86) - ZERO-LAG MP 3P + AUTO-START\n");
         std::printf("  781 RODAS DE FOGO | LARGADA AUTOMATICA | F10=Max | TAB=Pular\n");
         std::printf("============================================================\n");
         g_config.PrintSummary();
@@ -815,10 +833,20 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
 
         g_multiplayer.PollHotkeysAndMenuHeartbeat(g_config.Get());
 
+        if (cfg.writeDiagReport) {
+            // Fecha o relatorio ~3 s depois do fim da corrida e grava em disco FORA da thread do jogo.
+            g_multiplayer.Diagnostics().PollIdle(Multiplayer::NowSec());
+            DrainDiagReports(cfg);
+        }
+
         Sleep(static_cast<DWORD>(cfg.loopSleepMs));
     }
 
     g_multiplayer.Shutdown();
+    if (g_config.Get().writeDiagReport) {
+        g_multiplayer.Diagnostics().FlushFinal();
+        DrainDiagReports(g_config.Get());
+    }
     ShutdownHooks();
     if (g_telemetryFile) {
         std::fclose(g_telemetryFile);

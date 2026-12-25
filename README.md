@@ -1,4 +1,4 @@
-# Hot Wheels: Beat That! — Remaster HD + Mecânicas + IA + Multiplayer 3 Jogadores (`BeatThatMod v3.0`)
+# Hot Wheels: Beat That! — Remaster HD + Mecânicas + IA + Multiplayer 3 Jogadores (`BeatThatMod v3.1`)
 
 Pacote completo para **Hot Wheels: Beat That! (PC, 2007)** que entrega a experiência completa do Remaster + Multiplayer Online para **3 pessoas, cada uma no seu próprio PC e na sua tela cheia individual**:
 
@@ -6,7 +6,7 @@ Pacote completo para **Hot Wheels: Beat That! (PC, 2007)** que entrega a experi�
 - **Resolução Nativa Widescreen (1080p/4K) + 20 Músicas Restauradas:** libera a resolução nativa do seu monitor com gráficos no máximo e corrige o bug original do jogo que repetia apenas a 1ª música em todas as pistas.
 - **Nova Mecânica & Atributos Máximos:** **Super Pulo** vertical com `Espaço` durante o Nitro + modo **MaxStats** (`F10` liga/desliga ao vivo).
 - **Nova IA dos Bots (`v1.7`):** bots seguem o melhor traçado, quebram paredes dos atalhos sem hesitar, disputam posição roda-a-roda e **não freiam na frente para esperar**.
-- **Multiplayer Online 3 Jogadores (`BeatThatNet v3.0 — Zero-Lag Async 64 Hz`):** thread de rede assíncrona dedicada (zero quedas de FPS), física real `PhysX 2.4` conduzida por velocidade suave, descoberta automática contínua no **Radmin VPN** (no menu e na corrida, sem precisar digitar IP!), alinhamento automático de largada (`P0`, `G1`, `G2`) e **Largada Simultânea 100% Automática** (sem precisar apertar `F4` ou `F5`!).
+- **Multiplayer Online 3 Jogadores (`BeatThatNet v4 / Mod v3.1 — Zero-Lag Async 64 Hz`):** thread de rede assíncrona dedicada (zero quedas de FPS), física real `PhysX 2.4` conduzida por velocidade suave, descoberta automática contínua no **Radmin VPN**, distinção inteligente entre amigo **no menu** vs **carregando a pista**, **Largada Simultânea 100% Automática** (sem precisar apertar `F4` ou `F5`!) e relatório pós-corrida em memória (`scripts\BeatThatMod_diag.txt`, gravado só após o fim da corrida).
 - **Desbloqueio Total Automático (781 Rodas de Fogo):** libera **todos os carros, todas as pinturas, todas as zonas e todas as pistas/arenas** automaticamente em qualquer perfil (inclusive contas novas dos amigos que nunca jogaram a campanha!).
 
 ---
@@ -21,10 +21,10 @@ Acesse a [**Release v2.0.0**](../../releases/tag/v2.0.0) e baixe:
 - **Amigo 1 (`Jogador 2`):** [`Pacote_Amigo1_Jogador2.zip`](../../releases/download/v2.0.0/Pacote_Amigo1_Jogador2.zip)
 - **Amigo 2 (`Jogador 3`):** [`Pacote_Amigo2_Jogador3.zip`](../../releases/download/v2.0.0/Pacote_Amigo2_Jogador3.zip)
 
-### Opção B — Atualização Instantânea para `v3.0` (~110 KB, só para quem já instalou antes!)
-> **Importante:** todos os 3 jogadores devem usar a `v3.0` para compatibilidade do protocolo de rede sem lag.
+### Opção B — Atualização Instantânea para `v3.1` (~120 KB, só para quem já instalou antes!)
+> **Importante:** todos os 3 jogadores devem usar a `v3.1` (`BeatThatNet v4`) para compatibilidade do protocolo de rede.
 
-Se você **já instalou** o pacote completo anteriormente e só quer atualizar para o **Multiplayer v3.0 (Zero-Lag + Largada Simultânea Automática + 781 Rodas de Fogo)** sem mexer no seu `PlayerSlot`:
+Se você **já instalou** o pacote completo anteriormente e só quer atualizar para o **Multiplayer v3.1 (Zero-Lag + Fase de Carregamento + Diagnóstico Pós-Corrida + 781 Rodas de Fogo)** sem mexer no seu `PlayerSlot`:
 - **Qualquer amigo (`Jogador 2` ou `Jogador 3`):** [`Atualizacao_Rapida_Desbloqueio_781.zip`](../../releases/download/v2.0.0/Atualizacao_Rapida_Desbloqueio_781.zip) *(extraia dentro de `Hot Wheels\Bin\` substituindo `scripts\BeatThatMod.asi` com o jogo fechado)*.
 
 ---

@@ -19,13 +19,14 @@ import struct
 import time
 
 NET_MAGIC = 0x48574D50  # 'HWMP'
-NET_VERSION = 3
+NET_VERSION = 4
 
 PHASE_MENU_LOADING = 0
 PHASE_INTRO_COUNTDOWN = 1
 PHASE_WAITING_GRID = 2
 PHASE_COUNTDOWN_GO = 3
 PHASE_RACING_LIVE = 4
+PHASE_LOADING_TRACK = 5
 
 PKT_FLAG_IN_RACE = 1 << 0
 PKT_FLAG_RELAYED = 1 << 1
@@ -204,7 +205,20 @@ def run_self_test():
         assert pcmd["launch_token"] == 7
         assert pcmd["go_remaining_ms"] == 550
 
-        print("[OK] Self-test BeatThatNet v3 aprovado! (152 bytes, Async Zero-Lag + Auto-Sync Start OK)")
+        # Fase de carregamento (v4): amigo ainda carregando a pista
+        load_pkt = build_packet(origin_slot=3, seq=12, race_phase=PHASE_LOADING_TRACK)
+        s3.sendto(load_pkt, ("127.0.0.1", p1))
+        raw_load, _ = s1.recvfrom(1024)
+        pload = parse_packet(raw_load)
+        assert pload["race_phase"] == PHASE_LOADING_TRACK
+        assert (pload["flags"] & PKT_FLAG_IN_RACE) == 0
+
+        # Versao antiga (v3) deve ser rejeitada pelo parser
+        old = bytearray(raw_load)
+        old[4] = 3
+        assert parse_packet(bytes(old)) is None
+
+        print("[OK] Self-test BeatThatNet v4 aprovado! (152 bytes, fase de carregamento + Auto-Sync Start OK)")
     finally:
         s1.close()
         s2.close()

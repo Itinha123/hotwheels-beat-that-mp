@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "Config.h"
+#include "Diagnostics.h"
 #include "GameMemory.h"
 
 namespace Multiplayer {
@@ -36,7 +37,7 @@ namespace Multiplayer {
 // ============================================================================
 
 inline constexpr uint32_t kNetMagic   = 0x48574D50u; // 'HWMP'
-inline constexpr uint8_t  kNetVersion = 3;
+inline constexpr uint8_t  kNetVersion = 4;
 
 enum RacePhase : uint8_t {
     PHASE_MENU_LOADING    = 0, // No menu ou na tela de carregamento
@@ -44,6 +45,7 @@ enum RacePhase : uint8_t {
     PHASE_WAITING_GRID    = 2, // 3-2-1 nativo concluido ("GO!"), aguardando amigos na largada
     PHASE_COUNTDOWN_GO    = 3, // Contagem curta simultanea disparada (goRemainingMs)
     PHASE_RACING_LIVE     = 4, // Corrida liberada e em andamento!
+    PHASE_LOADING_TRACK   = 5, // Carregando a pista (amigo ja escolheu e esta quase chegando)
 };
 
 enum NetPacketFlags : uint8_t {
@@ -321,11 +323,12 @@ inline void DriveVehicleKinematics(uintptr_t veh, const NetCarKinematics& st, bo
     GameMemory::SafeWrite<uint8_t>(veh, GameMemory::VehicleOffsets::SuperchargeActive, st.boosting);
 }
 
-// Mantem o carro 100% fixo no slot de largada enquanto mede o impulso de motor do "GO!" nativo do HOT.exe
-inline bool HoldAndProbeNativeGo(uintptr_t veh, const NetCarKinematics& holdPose) {
+// Mantem o carro 100% fixo no slot de largada enquanto mede a aceleracao real (m/s^2) do "GO!" nativo do HOT.exe
+inline bool HoldAndProbeNativeGo(uintptr_t veh, const NetCarKinematics& holdPose, float dt, double elapsedSinceEnter, int& goStreak, float& maxFwd) {
     if (!GameMemory::IsValidAddress(veh) || !IsFiniteVec3(holdPose.pos)) return false;
 
     bool detectedGo = false;
+    const float safeDt = std::max(0.004f, std::min((dt > 0.0f ? dt : 0.016667f), 0.050f));
     const GameMemory::Vec3 fwd = NormalizeVec3(holdPose.forward, { 0.0f, 0.0f, 1.0f });
 
     uintptr_t actor = 0;
@@ -344,13 +347,18 @@ inline bool HoldAndProbeNativeGo(uintptr_t veh, const NetCarKinematics& holdPose
             GameMemory::Vec3 lv{};
             getLinVelFn(reinterpret_cast<void*>(actor), &lv);
             if (IsFiniteVec3(lv, 500.0f)) {
-                const float fwdSpd = DotVec3(lv, fwd);
-                if (fwdSpd > 1.80f) {
-                    detectedGo = true;
+                // Velocidade zerada a cada quadro: mede aceleracao real (m/s^2) independente de 30/60/144 FPS!
+                // Ignora os primeiros 2.2s de acomodacao da suspensao no spawn (o 3-2-1 nativo dura >= 3.0s).
+                const float fwdSpd   = DotVec3(lv, fwd);
+                const float fwdAccel = fwdSpd / safeDt;
+                if (fwdSpd > maxFwd) maxFwd = fwdSpd;
+                if (elapsedSinceEnter >= 2.20 && fwdAccel > 7.5f && fwdSpd > 0.05f) {
+                    ++goStreak;
+                } else {
+                    goStreak = 0;
                 }
-                const GameMemory::Vec3 dampedLv = detectedGo
-                    ? zeroVec
-                    : GameMemory::Vec3{ lv.x * 0.90f, 0.0f, lv.z * 0.90f };
+                detectedGo = (goStreak >= 5);
+                const GameMemory::Vec3 dampedLv = zeroVec;
                 setPosFn(reinterpret_cast<void*>(actor), &holdPose.pos);
                 setQuatFn(reinterpret_cast<void*>(actor), &q);
                 setLinVelFn(reinterpret_cast<void*>(actor), &dampedLv);
@@ -494,7 +502,10 @@ public:
 
     void NotifyTrackReloading() {
         m_pendingTrackReload.store(true);
+        m_loadingSinceSec.store(NowSec());
     }
+
+    Diag::Collector& Diagnostics() { return m_diag; }
 
     // Chamado em ModMainThread (~16ms): apenas verifica tecla opcional de destravamento imediato (Tab / F5)
     void PollHotkeysAndMenuHeartbeat(const ModConfig& cfg) {
@@ -531,7 +542,7 @@ public:
         outIsLocalPlayer = (veh == m_roster.localPlayerVeh);
 
         if (outIsLocalPlayer) {
-            HandleLocalPlayerOnMainThread(veh, now, cfg);
+            HandleLocalPlayerOnMainThread(veh, dt, now, cfg);
             return false;
         }
 
@@ -568,12 +579,15 @@ public:
                 holdPose.realSpeed = 0.0f;
                 holdPose.boosting  = 0;
                 // Usa os bots puros (aiIndex >= 2, ou ultimo bot) para detectar o instante exato do "GO!" nativo!
+                // Apenas UM bot (o ultimo do grid) serve de sonda, para a contagem de quadros consecutivos ser confiavel.
                 const bool isProbeBot = (!m_roster.nativeGoReached)
-                    && (aiIndex >= 2 || aiIndex == (m_roster.aiCount - 1));
+                    && (m_roster.aiCount >= 3) && (aiIndex == (m_roster.aiCount - 1));
                 if (isProbeBot) {
-                    if (HoldAndProbeNativeGo(veh, holdPose)) {
-                        m_roster.nativeGoReached = true;
-                        m_roster.nativeGoSec     = now;
+                    float thr = 0.0f;
+                    GameMemory::SafeRead<float>(veh, GameMemory::VehicleOffsets::SpeedScalar, thr);
+                    if (thr > m_roster.maxBotThrottle) m_roster.maxBotThrottle = thr;
+                    if (HoldAndProbeNativeGo(veh, holdPose, dt, now - m_roster.raceEnterSec, m_roster.goStreakBot, m_roster.maxHoldFwdBot)) {
+                        MarkNativeGo(now, "sonda-bot");
                     }
                 } else {
                     DriveVehicleKinematics(veh, holdPose, true);
@@ -637,6 +651,11 @@ private:
         uint32_t         activeLaunchTok  = 0;
         uint16_t         instanceId       = 0;
         bool             nativeGoReached  = false;
+        int              goStreakBot      = 0;
+        int              goStreakLocal    = 0;
+        float            maxHoldFwdBot    = 0.0f;
+        float            maxHoldFwdLocal  = 0.0f;
+        float            maxBotThrottle   = 0.0f;
         bool             barrierReleased  = false;
         bool             waitTonePlayed   = false;
         double           lastAnyTickSec   = 0.0;
@@ -657,6 +676,7 @@ private:
         m_roster.raceEnterSec   = now;
         m_roster.instanceId     = nextInst;
         m_forceSkipBarrier.store(false);
+        m_diag.BeginRace(now, nextInst);
 
         EnterCriticalSection(&m_lock);
         for (int i = 0; i < 3; ++i) {
@@ -804,6 +824,23 @@ private:
         m_forceSkipBarrier.store(true);
     }
 
+    void MarkNativeGo(double now, const char* via) {
+        if (m_roster.nativeGoReached) return;
+        m_roster.nativeGoReached = true;
+        m_roster.nativeGoSec     = now;
+        m_diag.SetGoDetected(now - m_roster.raceEnterSec, via);
+        m_diag.AddEvent(now, "GO nativo detectado (%s)", via);
+    }
+
+    void ReleaseBarrier(double now, const char* reason) {
+        if (m_roster.barrierReleased) return;
+        m_roster.barrierReleased = true;
+        const double waited = (m_roster.nativeGoSec > 0.0) ? (now - m_roster.nativeGoSec) : 0.0;
+        m_diag.SetProbe(m_roster.maxHoldFwdBot, m_roster.maxBotThrottle);
+        m_diag.SetRelease(waited, reason);
+        m_diag.AddEvent(now, "LIBERADO: %s (esperou %.1fs apos o GO)", reason, waited);
+    }
+
     // Barreira 100% Automatica de Largada Simultanea:
     //   - Se nenhum amigo estiver online na sala -> retorna false (corrida solo imediata!).
     //   - Se 1 ou 2 amigos estiverem online na sala -> quem carregar a pista primeiro fica
@@ -817,8 +854,7 @@ private:
 
         if (m_forceSkipBarrier.load()) {
             if (m_roster.goReleaseAtSec == 0.0) {
-                m_roster.nativeGoReached = true;
-                if (m_roster.nativeGoSec == 0.0) m_roster.nativeGoSec = now;
+                MarkNativeGo(now, "tecla-Tab");
                 m_roster.activeLaunchTok = ++m_launchTokenGen;
                 m_roster.goReleaseAtSec  = now + 0.55;
                 QueueAudioAlert(ALERT_AUTO_GO);
@@ -827,8 +863,7 @@ private:
 
         const double elapsedSinceEnter = now - m_roster.raceEnterSec;
         if (!m_roster.nativeGoReached && elapsedSinceEnter >= 13.5) {
-            m_roster.nativeGoReached = true;
-            m_roster.nativeGoSec     = now;
+            MarkNativeGo(now, "tempo-limite-13.5s");
         }
 
         const double maxWaitAfterGo = std::max(5.0, std::min(static_cast<double>(cfg.mpAutoStartMaxWaitSec), 45.0));
@@ -836,15 +871,18 @@ private:
         // Se ja estamos na contagem final curta (~0.55s, PHASE_COUNTDOWN_GO):
         if (m_roster.goReleaseAtSec > 0.0) {
             if (now >= m_roster.goReleaseAtSec) {
-                m_roster.barrierReleased = true;
+                ReleaseBarrier(now, "largada simultanea");
                 return false;
             }
             return true;
         }
 
-        int onlineFriends           = 0;
-        int friendsReadyAfterGo     = 0;
-        int friendsInIntroSameTrack = 0;
+        int  onlineFriends          = 0;
+        int  menuFriends            = 0;
+        int  relevantFriends        = 0; // amigos que JA estao no caminho da mesma corrida
+        int  readyFriends           = 0; // ... e que ja terminaram o 3-2-1-GO e esperam no grid
+        int  loadingFriends         = 0;
+        int  introFriends           = 0;
         bool anyFriendAlreadyRacing = false;
         uint32_t remoteGoToken      = 0;
         uint16_t remoteGoRemMs      = 0;
@@ -860,63 +898,94 @@ private:
             }
             ++onlineFriends;
 
-            const bool sameTrack = IsFiniteVec3(p.trackOriginP0)
+            const bool fresh     = (now - p.lastInRaceSec) < 1.5;
+            const bool sameTrack = fresh && IsFiniteVec3(p.trackOriginP0)
                 && (DistSqVec3(p.trackOriginP0, m_roster.origTrackP0) < (35.0f * 35.0f));
 
-            if (p.racePhase == PHASE_RACING_LIVE && sameTrack && (now - p.lastInRaceSec) < 1.5) {
-                anyFriendAlreadyRacing = true;
-            } else if (p.racePhase == PHASE_COUNTDOWN_GO && p.goRemainingMs > 0 && sameTrack) {
-                remoteGoToken = p.launchToken;
-                remoteGoRemMs = p.goRemainingMs;
-                ++friendsReadyAfterGo;
-            } else if (p.racePhase == PHASE_WAITING_GRID && sameTrack && (now - p.lastInRaceSec) < 1.5) {
-                ++friendsReadyAfterGo;
-            } else if (p.racePhase == PHASE_INTRO_COUNTDOWN && sameTrack && (now - p.lastInRaceSec) < 1.5) {
-                ++friendsInIntroSameTrack;
+            switch (p.racePhase) {
+                case PHASE_LOADING_TRACK:
+                    ++relevantFriends;
+                    ++loadingFriends;
+                    break;
+                case PHASE_INTRO_COUNTDOWN:
+                    if (sameTrack) { ++relevantFriends; ++introFriends; }
+                    break;
+                case PHASE_WAITING_GRID:
+                    if (sameTrack) { ++relevantFriends; ++readyFriends; }
+                    break;
+                case PHASE_COUNTDOWN_GO:
+                    if (sameTrack && p.goRemainingMs > 0) {
+                        remoteGoToken = p.launchToken;
+                        remoteGoRemMs = p.goRemainingMs;
+                        ++relevantFriends;
+                        ++readyFriends;
+                    }
+                    break;
+                case PHASE_RACING_LIVE:
+                    if (sameTrack) anyFriendAlreadyRacing = true;
+                    break;
+                default:
+                    ++menuFriends; // parado no menu: NAO segura a largada dos outros
+                    break;
             }
         }
         LeaveCriticalSection(&m_lock);
 
-        // Solo (nenhum amigo online): libera direto sem segurar nem tocar bipe!
+        // Solo (ninguem online na sala): libera direto, sem segurar nem tocar bipe!
         if (onlineFriends == 0) {
-            m_roster.barrierReleased = true;
+            ReleaseBarrier(now, "sem amigos online (solo)");
             return false;
         }
 
         // Entrando atrasado numa corrida que ja largou: libera assim que terminar o proprio 3-2-1-GO!
         if (anyFriendAlreadyRacing && m_roster.nativeGoReached) {
-            m_roster.barrierReleased = true;
+            ReleaseBarrier(now, "corrida dos amigos ja em andamento");
             return false;
         }
 
-        // Enquanto o NOSSO proprio 3-2-1-GO nativo ainda nao terminou, mantemos os carros no grid
+        // Enquanto o NOSSO proprio 3-2-1-GO nativo nao terminou, mantemos os carros no grid
         // e avisamos os amigos via PHASE_INTRO_COUNTDOWN que ja estamos na pista!
         if (!m_roster.nativeGoReached) {
             return true;
         }
 
-        // Se outro PC da sala ja disparou a contagem simultanea, sincroniza no mesmo milissegundo!
+        // Outro PC ja disparou a contagem simultanea: sincroniza no mesmo milissegundo!
         if (remoteGoToken != 0 && remoteGoRemMs > 0) {
             m_roster.activeLaunchTok = remoteGoToken;
             m_roster.goReleaseAtSec  = now + (static_cast<double>(remoteGoRemMs) * 0.001);
+            m_diag.AddEvent(now, "contagem simultanea recebida de um amigo (%u ms)", static_cast<unsigned>(remoteGoRemMs));
             QueueAudioAlert(ALERT_AUTO_GO);
             return true;
         }
 
         const double elapsedAfterGo = (m_roster.nativeGoSec > 0.0) ? (now - m_roster.nativeGoSec) : 0.0;
-        if (!m_roster.waitTonePlayed && elapsedAfterGo > 0.20 && friendsReadyAfterGo < onlineFriends) {
-            m_roster.waitTonePlayed = true;
-            QueueAudioAlert(ALERT_WAITING_GRID);
+
+        // Amigos online, mas todos so no menu: breve carencia (podem estar escolhendo a pista) e libera.
+        if (relevantFriends == 0) {
+            const double grace = std::max(0.0, static_cast<double>(cfg.mpMenuGraceSec));
+            if (elapsedAfterGo >= grace) {
+                ReleaseBarrier(now, "amigos online estao so no menu");
+                return false;
+            }
+            return true;
         }
 
-        // TODOS os amigos online ja terminaram o 3-2-1-GO na mesma pista? Larga todo mundo junto!
-        if (friendsReadyAfterGo >= onlineFriends) {
+        if (!m_roster.waitTonePlayed && elapsedAfterGo > 0.20 && readyFriends < relevantFriends) {
+            m_roster.waitTonePlayed = true;
+            QueueAudioAlert(ALERT_WAITING_GRID);
+            m_diag.AddEvent(now, "aguardando %d amigo(s) (carregando=%d intro=%d)",
+                            relevantFriends - readyFriends, loadingFriends, introFriends);
+        }
+
+        // TODOS os amigos a caminho ja terminaram o 3-2-1-GO na mesma pista? Larga todo mundo junto!
+        if (readyFriends >= relevantFriends) {
             if (m_roster.allReadySinceSec == 0.0) {
                 m_roster.allReadySinceSec = now;
             }
             if ((now - m_roster.allReadySinceSec) >= 0.12) {
                 m_roster.activeLaunchTok = ++m_launchTokenGen;
                 m_roster.goReleaseAtSec  = now + 0.55;
+                m_diag.AddEvent(now, "todos prontos: disparando contagem simultanea (%d amigo(s))", relevantFriends);
                 QueueAudioAlert(ALERT_AUTO_GO);
                 return true;
             }
@@ -924,13 +993,17 @@ private:
             m_roster.allReadySinceSec = 0.0;
         }
 
-        // Timeout de seguranca APOS o nosso 3-2-1-GO (estendido se o amigo ja estiver na intro da mesma pista):
-        const double effectiveTimeout = (friendsInIntroSameTrack > 0)
-            ? std::max(maxWaitAfterGo, 18.0)
-            : maxWaitAfterGo;
-        if (elapsedAfterGo >= effectiveTimeout) {
+        // Timeout de seguranca depois do nosso GO (maior se o amigo esta carregando / na intro da mesma pista):
+        double timeout = maxWaitAfterGo;
+        if (loadingFriends > 0) {
+            timeout = std::max(timeout, std::min(static_cast<double>(cfg.mpLoadingMaxWaitSec), 60.0));
+        } else if (introFriends > 0) {
+            timeout = std::max(timeout, 18.0);
+        }
+        if (elapsedAfterGo >= timeout) {
             m_roster.activeLaunchTok = ++m_launchTokenGen;
             m_roster.goReleaseAtSec  = now + 0.55;
+            m_diag.AddEvent(now, "TIMEOUT de %.0fs: largando sem esperar mais", timeout);
             QueueAudioAlert(ALERT_AUTO_GO);
             return true;
         }
@@ -938,7 +1011,8 @@ private:
         return true;
     }
 
-    void HandleLocalPlayerOnMainThread(uintptr_t playerVeh, double now, const ModConfig& cfg) {
+    void HandleLocalPlayerOnMainThread(uintptr_t playerVeh, float dt, double now, const ModConfig& cfg) {
+        m_diag.OnPlayerFrame(now);
         const bool holding = EvaluateAutoStartBarrier(now, cfg);
 
         if (holding && m_roster.localSpawnValid) {
@@ -948,9 +1022,11 @@ private:
             holdPose.realSpeed = 0.0f;
             holdPose.boosting  = 0;
             if (!m_roster.nativeGoReached) {
-                if (HoldAndProbeNativeGo(playerVeh, holdPose)) {
-                    m_roster.nativeGoReached = true;
-                    m_roster.nativeGoSec     = now;
+                // A sonda do jogador so vale quando nao ha bots suficientes (o jogador pode estar acelerando na contagem).
+                if (m_roster.aiCount >= 3) {
+                    DriveVehicleKinematics(playerVeh, holdPose, true);
+                } else if (HoldAndProbeNativeGo(playerVeh, holdPose, dt, now - m_roster.raceEnterSec, m_roster.goStreakLocal, m_roster.maxHoldFwdLocal)) {
+                    MarkNativeGo(now, "sonda-jogador");
                 }
             } else {
                 DriveVehicleKinematics(playerVeh, holdPose, true);
@@ -996,6 +1072,7 @@ private:
             || (!IsFiniteVec3(peer.trackOriginP0))
             || (DistSqVec3(peer.trackOriginP0, m_roster.origTrackP0) < (45.0f * 45.0f));
         const bool active = (peer.racePhase != PHASE_MENU_LOADING)
+            && (peer.racePhase != PHASE_LOADING_TRACK)
             && sameTrack
             && peer.netCar.valid
             && (peer.lastInRaceSec > 0.0)
@@ -1244,9 +1321,28 @@ private:
                         reinterpret_cast<sockaddr*>(&senderAddr),
                         &senderLen
                     );
+                    if (got == SOCKET_ERROR) {
+                        if (WSAGetLastError() == WSAEMSGSIZE) {
+                            // Pacote maior que o v4 (ex.: v2 de 432 bytes): amigo com versao antiga!
+                            if (pkt.magic == kNetMagic && pkt.version != kNetVersion) {
+                                m_diag.OnBadVersion(pkt.version);
+                            }
+                            continue;
+                        }
+                        break;
+                    }
                     if (got <= 0) break;
-                    if (got != sizeof(NetPacketV3)) continue;
-                    if (pkt.magic != kNetMagic || pkt.version != kNetVersion) continue;
+                    if (got != sizeof(NetPacketV3)) {
+                        if (got >= 5 && pkt.magic == kNetMagic && pkt.version != kNetVersion) {
+                            m_diag.OnBadVersion(pkt.version);
+                        }
+                        continue;
+                    }
+                    if (pkt.magic != kNetMagic) continue;
+                    if (pkt.version != kNetVersion) {
+                        m_diag.OnBadVersion(pkt.version);
+                        continue;
+                    }
                     if (pkt.originSlot < 1 || pkt.originSlot > 3) continue;
 
                     ProcessIncomingPacket(pkt, senderAddr);
@@ -1272,6 +1368,12 @@ private:
                 ? ((now - lastRaceSendSec) >= 0.0155)  // ~64 Hz liso em corrida
                 : ((now - lastMenuSendSec) >= 0.2000); // 5 Hz no menu/loading para conexao instantanea
 
+            const double loadSince = m_loadingSinceSec.load();
+            const bool loadingNow = !inRaceNow && loadSince > 0.0 && (now - loadSince) < 30.0
+                && m_outgoing.lastRaceFrameSec < loadSince;
+            const uint8_t idlePhase = loadingNow ? static_cast<uint8_t>(PHASE_LOADING_TRACK)
+                                                 : static_cast<uint8_t>(PHASE_MENU_LOADING);
+
             if (dueSend) {
                 if (inRaceNow) lastRaceSendSec = now;
                 else           lastMenuSendSec = now;
@@ -1279,7 +1381,7 @@ private:
                 outPkt.magic          = kNetMagic;
                 outPkt.version        = kNetVersion;
                 outPkt.originSlot     = static_cast<uint8_t>(localSlot);
-                outPkt.racePhase      = inRaceNow ? m_outgoing.racePhase : PHASE_MENU_LOADING;
+                outPkt.racePhase      = inRaceNow ? m_outgoing.racePhase : idlePhase;
                 outPkt.flags          = inRaceNow ? PKT_FLAG_IN_RACE : 0;
                 outPkt.seq            = ++m_sendSeq;
                 outPkt.launchToken    = inRaceNow ? m_outgoing.launchToken : 0;
@@ -1367,6 +1469,8 @@ private:
             newlyConnected = true;
         }
 
+        m_diag.OnPacket(idx, now, pkt.seq, peer.lastSeq, !newlyConnected,
+                        (pkt.flags & PKT_FLAG_IN_RACE) != 0, pkt.racePhase);
         peer.lastSeq        = pkt.seq;
         peer.lastRecvSec    = now;
         peer.racePhase      = pkt.racePhase;
@@ -1442,6 +1546,8 @@ private:
     std::atomic<uint32_t>      m_launchTokenGen{ 1 };
     std::atomic<bool>          m_forceSkipBarrier{ false };
     std::atomic<bool>          m_pendingTrackReload{ false };
+    std::atomic<double>        m_loadingSinceSec{ 0.0 };
+    Diag::Collector            m_diag;
     std::atomic<int>           m_pendingAudio{ ALERT_NONE };
     bool                       m_prevSkipKey        = false;
 };

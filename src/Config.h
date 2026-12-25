@@ -9,6 +9,7 @@ struct ModConfig {
     // [General]
     bool  enableDebugConsole = false;
     bool  enableTelemetryLog = false;
+    bool  writeDiagReport    = true;  // Relatorio de diagnostico gravado so ao fim da corrida (thread separada)
     int   reloadKey          = VK_F9;
     int   loopSleepMs        = 16;
 
@@ -70,7 +71,9 @@ struct ModConfig {
     std::string mpPeer2IP              = "";    // Opcional: IP direto extra
     bool        mpAutoDiscovery        = true;  // Descoberta automatica continua (Menu + Corrida)
     bool        mpAutoSyncStart        = true;  // Largada simultanea 100% automatica quando todos carregam!
-    float       mpAutoStartMaxWaitSec  = 15.0f; // Timeout de seguranca apos o GO caso 1 amigo fique no menu
+    float       mpAutoStartMaxWaitSec  = 15.0f; // Timeout de seguranca apos o GO (amigo ainda na intro)
+    float       mpLoadingMaxWaitSec    = 25.0f; // Quanto esperar um amigo que ainda esta CARREGANDO a pista
+    float       mpMenuGraceSec         = 10.0f; // Janela apos o GO esperando amigo clicar na pista no menu (Tab pula na hora)
     bool        mpSyncRemainingBots    = false; // Desativado na v3.0 para zero stutter no PhysX
     bool        mpAutoGridSwap         = true;  // Posiciona J1=P0, J2=G1, J3=G2 sem sobreposicao na largada
     bool        mpAudioAlerts          = true;  // Bipes curtos ao conectar amigo e no disparo simultaneo
@@ -114,6 +117,7 @@ public:
         // mesmo em arquivos BeatThatMod.ini antigos dos amigos (eliminando travamentos de FPS!)
         c.enableDebugConsole = ReadBool("General", "OpenDebugConsole", c.enableDebugConsole);
         c.enableTelemetryLog = ReadBool("General", "EnableTelemetryLog", c.enableTelemetryLog);
+        c.writeDiagReport    = ReadBool("General", "WriteDiagReport", c.writeDiagReport);
         c.reloadKey          = ReadInt("General", "ReloadKey", c.reloadKey);
         c.loopSleepMs        = ReadInt("General", "LoopSleepMs", c.loopSleepMs);
         if (c.loopSleepMs < 4) c.loopSleepMs = 4;
@@ -176,6 +180,8 @@ public:
         c.mpAutoDiscovery        = ReadBool("Multiplayer", "AutoDiscoveryBroadcast", c.mpAutoDiscovery);
         c.mpAutoSyncStart        = ReadBool("Multiplayer", "AutoSyncStart", c.mpAutoSyncStart);
         c.mpAutoStartMaxWaitSec  = ReadFloat("Multiplayer", "AutoStartMaxWaitSec", c.mpAutoStartMaxWaitSec);
+        c.mpLoadingMaxWaitSec    = ReadFloat("Multiplayer", "LoadingMaxWaitSec", c.mpLoadingMaxWaitSec);
+        c.mpMenuGraceSec         = ReadFloat("Multiplayer", "MenuGraceSec", c.mpMenuGraceSec);
         c.mpSyncRemainingBots    = ReadBool("Multiplayer", "SyncRemainingBots", c.mpSyncRemainingBots);
         c.mpAutoGridSwap         = ReadBool("Multiplayer", "AutoGridSwap", c.mpAutoGridSwap);
         c.mpAudioAlerts          = ReadBool("Multiplayer", "AudioAlerts", c.mpAudioAlerts);
