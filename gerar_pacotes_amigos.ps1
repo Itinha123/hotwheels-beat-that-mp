@@ -4,8 +4,8 @@ param(
     [switch]$NoAutoIP,
     [bool]$IncludeRemaster = $true,
     [switch]$DeployLocal,
-    [string]$GameBinDir = "C:\Users\ithan\OneDrive\Jogos\Hot Wheels\Bin",
-    [string]$UmodSourceRoot = "C:\Users\ithan\OneDrive\Jogos\uMod_v1_r44"
+    [string]$GameBinDir = ".\Hot Wheels\Bin",
+    [string]$UmodSourceRoot = ".\uMod_v1_r44"
 )
 
 $ErrorActionPreference = "Stop"
@@ -123,7 +123,8 @@ O QUE VEM NESTE PACOTE:
   - Nova Mecanica: Super Pulo vertical com Espaco durante o Nitro
   - Nova IA dos Bots: tracado ideal, quebra atalhos e nao freia na frente
   - Modo Atributos Maximos (F10 liga/desliga ao vivo)
-  - Multiplayer Online 3 Jogadores em Telas Individuais (UDP 60 Hz)
+  - Desbloqueio Total Automatico: 781 Rodas de Fogo + Todos os Carros e Pistas
+  - Multiplayer Online 3 Jogadores v3.0 (Zero-Lag Async 64 Hz + Largada Automatica!)
 
 COMO INSTALAR (1 MINUTO):
   1. Extraia TODO o conteudo deste ZIP diretamente dentro da pasta Bin
@@ -136,13 +137,16 @@ COMO INSTALAR (1 MINUTO):
       cria o atalho 'Hot Wheels Beat That! (Remaster + Multiplayer)'
       na sua Area de Trabalho!)
 
-COMO JOGAR ONLINE EM 3 PESSOAS:
+COMO JOGAR ONLINE EM 3 PESSOAS (100% AUTOMATICO):
   1. Abra o Radmin VPN e entre na mesma sala do Jogador 1 (Host).
   2. Abra o jogo SEMPRE pelo atalho novo da Area de Trabalho
      (ou clicando em 2_JOGAR_REMASTER_MP.bat) para carregar as texturas HD!
+     O mod encontra e conecta os amigos na sala automaticamente!
   3. Va em 1 Jogador -> Corrida Unica e escolham a MESMA Zona e Pista.
-     (Na largada, o Jogador 1 usa F4 para segurar o grid e F5 para
-      disparar a Largada Sincronizada 3... 2... 1... JA!)
+     Quem terminar o "3-2-1-GO" primeiro aguarda automaticamente alinhado
+     no grid ate todos os amigos carregarem, e todos largam juntos no
+     mesmo milissegundo ao som do bipe "BEEP - JA!" (sem precisar de F4/F5!).
+     (Opcional: aperte TAB se quiser largar na hora sem esperar amigo AFK.)
 "@
     Set-Content -Path (Join-Path $stageDir "LEIA-ME_JOGADOR_$Slot.txt") -Value $readme -Encoding UTF8
 
@@ -163,15 +167,17 @@ $quickScripts = Join-Path $quickStage "scripts"
 New-Item -ItemType Directory -Path $quickScripts -Force | Out-Null
 Copy-Item -Force $AsiPath (Join-Path $quickScripts "BeatThatMod.asi")
 $quickReadme = @"
-ATUALIZACAO RAPIDA - DESBLOQUEIO TOTAL (781 RODAS DE FOGO + TODOS OS CARROS E PISTAS)
+ATUALIZACAO RAPIDA v3.0 - ZERO-LAG + LARGADA AUTOMATICA SIMULTANEA + 781 RODAS DE FOGO
+
+IMPORTANTE: Todos os 3 jogadores (Host + Amigo 1 + Amigo 2) devem estar na v3.0!
 
 Para quem JA instalou o pacote completo anteriormente:
 1. Feche o jogo (HOT.exe).
 2. Extraia a pasta 'scripts' deste ZIP dentro da pasta 'Hot Wheels\Bin\' e confirme substituir o BeatThatMod.asi.
-   (Isso NAO altera o seu PlayerSlot=2 ou PlayerSlot=3 no BeatThatMod.ini!)
-3. Abra o jogo: todos os carros, pinturas, zonas e pistas ja estarao liberados com 781 Rodas de Fogo!
+   (Isso NAO altera o seu PlayerSlot=2 ou PlayerSlot=3 no BeatThatMod.ini e ja desativa automaticamente o console de debug antigo para rodar a 60+ FPS liso!)
+3. Abra o jogo: conexao no Radmin VPN, largada simultanea (sem precisar de F4/F5) e 781 Rodas de Fogo funcionam 100% automaticamente!
 "@
-Set-Content -Path (Join-Path $quickStage "LEIA-ME_ATUALIZACAO_781.txt") -Value $quickReadme -Encoding UTF8
+Set-Content -Path (Join-Path $quickStage "LEIA-ME_ATUALIZACAO_V3.txt") -Value $quickReadme -Encoding UTF8
 $quickZip = Join-Path $DistDir "Atualizacao_Rapida_Desbloqueio_781.zip"
 if (Test-Path $quickZip) { Remove-Item -Force $quickZip }
 [System.IO.Compression.ZipFile]::CreateFromDirectory($quickStage, $quickZip)

@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-Validador e Simulador UDP 3 Jogadores — BeatThatNet v2 (432 bytes)
+Validador e Simulador UDP 3 Jogadores — BeatThatNet v3 (152 bytes, Zero-Lag Async + Auto-Start)
 
 Modos:
   python test_mp_3p_sim.py --self-test
-      Valida empacotamento binario C++ (432 bytes), Peer Exchange, Host Relay
-      e comando de Largada Sincronizada (3-2-1-JA).
+      Valida empacotamento binario C++ NetPacketV3 (152 bytes), Peer Exchange,
+      Host Relay e maquina de estados da Largada Simultanea Automatica.
 
   python test_mp_3p_sim.py --bot-friends
-      Simula Jogador 2 e Jogador 3 via UDP local (127.0.0.1:27888) espelhando
-      ao lado do carro do Jogador 1 para voce testar sozinho no seu PC antes
-      dos amigos entrarem!
+      Simula Jogador 2 e Jogador 3 via UDP local (127.0.0.1:27888) participando
+      da largada automatica e correndo ao lado do Jogador 1!
 """
 
 import argparse
@@ -20,21 +19,26 @@ import struct
 import time
 
 NET_MAGIC = 0x48574D50  # 'HWMP'
-NET_VERSION = 2
+NET_VERSION = 3
 
-PKT_STATE_HEARTBEAT = 1
-PKT_RACE_START_CMD = 2
+PHASE_MENU_LOADING = 0
+PHASE_INTRO_COUNTDOWN = 1
+PHASE_WAITING_GRID = 2
+PHASE_COUNTDOWN_GO = 3
+PHASE_RACING_LIVE = 4
 
 PKT_FLAG_IN_RACE = 1 << 0
 PKT_FLAG_RELAYED = 1 << 1
 PKT_FLAG_HAS_BOTS = 1 << 2
-PKT_FLAG_GATE_HOLD = 1 << 3
 
-# NetCarKinematics: pos(3f) quat(4f) right(3f) up(3f) fwd(3f) linVel(3f) angVel(3f) realSpeed(1f) boost,gnd,valid,res(4B)
+# NetCarKinematics (96 bytes):
+# pos(3f) quat(4f) right(3f) up(3f) fwd(3f) linVel(3f) angVel(3f) realSpeed(1f) boost,gnd,valid,res(4B)
 CAR_FMT = "<3f4f3f3f3f3f3ff4B"
 ENDPOINT_FMT = "<IHBB"
-HEADER_FMT = "<IBBBBIIIHH"
-PACKET_SIZE = 432
+# Header NetPacketV3 (32 bytes):
+# magic(I) version(B) originSlot(B) racePhase(B) flags(B) seq(I) launchToken(I) goRemainingMs(H) raceInstanceId(H) trackOriginP0(3f)
+HEADER_FMT = "<IBBBBIIHH3f"
+PACKET_SIZE = 152
 
 
 def pack_car(
@@ -87,30 +91,30 @@ def unpack_car(buf):
 def build_packet(
     origin_slot,
     seq,
+    race_phase=PHASE_MENU_LOADING,
     flags=0,
-    pkt_type=PKT_STATE_HEARTBEAT,
-    cmd_id=0,
-    countdown_ms=0,
+    launch_token=0,
+    go_remaining_ms=0,
+    race_instance_id=1,
+    track_origin_p0=(0.0, 0.0, 0.0),
     player_car_bytes=None,
 ):
-    tick_ms = int(time.monotonic() * 1000) & 0xFFFFFFFF
     hdr = struct.pack(
         HEADER_FMT,
         NET_MAGIC,
         NET_VERSION,
-        pkt_type,
         origin_slot,
+        race_phase,
         flags,
         seq,
-        tick_ms,
-        cmd_id,
-        countdown_ms,
-        0,
+        launch_token,
+        go_remaining_ms,
+        race_instance_id,
+        *track_origin_p0,
     )
     peers = b"".join(struct.pack(ENDPOINT_FMT, 0, 0, i + 1, 0) for i in range(3))
     p_car = player_car_bytes if player_car_bytes else pack_car(valid=0)
-    bots = pack_car(valid=0) * 3
-    pkt = hdr + peers + p_car + bots
+    pkt = hdr + peers + p_car
     assert len(pkt) == PACKET_SIZE, f"Tamanho invalido: {len(pkt)} != {PACKET_SIZE}"
     return pkt
 
@@ -118,18 +122,19 @@ def build_packet(
 def parse_packet(data):
     if len(data) != PACKET_SIZE:
         return None
-    hdr = struct.unpack(HEADER_FMT, data[:24])
+    hdr = struct.unpack(HEADER_FMT, data[:32])
     if hdr[0] != NET_MAGIC or hdr[1] != NET_VERSION:
         return None
-    p_car = unpack_car(data[48:144])
+    p_car = unpack_car(data[56:152])
     return {
-        "pkt_type": hdr[2],
-        "origin_slot": hdr[3],
+        "origin_slot": hdr[2],
+        "race_phase": hdr[3],
         "flags": hdr[4],
         "seq": hdr[5],
-        "tick_ms": hdr[6],
-        "cmd_id": hdr[7],
-        "countdown_ms": hdr[8],
+        "launch_token": hdr[6],
+        "go_remaining_ms": hdr[7],
+        "race_instance_id": hdr[8],
+        "track_origin_p0": hdr[9:12],
         "player_car": p_car,
     }
 
@@ -137,7 +142,8 @@ def parse_packet(data):
 def run_self_test():
     assert struct.calcsize(CAR_FMT) == 96, f"CAR_FMT={struct.calcsize(CAR_FMT)}"
     assert struct.calcsize(ENDPOINT_FMT) == 8, f"ENDPOINT_FMT={struct.calcsize(ENDPOINT_FMT)}"
-    assert struct.calcsize(HEADER_FMT) == 24, f"HEADER_FMT={struct.calcsize(HEADER_FMT)}"
+    assert struct.calcsize(HEADER_FMT) == 32, f"HEADER_FMT={struct.calcsize(HEADER_FMT)}"
+    assert 32 + 24 + 96 == PACKET_SIZE
 
     s1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -148,19 +154,31 @@ def run_self_test():
         s3.bind(("127.0.0.1", 0))
         p1, p2, p3 = s1.getsockname()[1], s2.getsockname()[1], s3.getsockname()[1]
 
+        track_p0 = (240.2, 1.1, 493.9)
         car2 = pack_car(pos=(245.5, 1.2, 725.0), real_speed=64.0, boosting=1, valid=1)
-        pkt2 = build_packet(origin_slot=2, seq=10, flags=PKT_FLAG_IN_RACE, player_car_bytes=car2)
+        pkt2 = build_packet(
+            origin_slot=2,
+            seq=10,
+            race_phase=PHASE_WAITING_GRID,
+            flags=PKT_FLAG_IN_RACE,
+            race_instance_id=3,
+            track_origin_p0=track_p0,
+            player_car_bytes=car2,
+        )
         s2.sendto(pkt2, ("127.0.0.1", p1))
 
         raw, _ = s1.recvfrom(1024)
         parsed = parse_packet(raw)
         assert parsed is not None
         assert parsed["origin_slot"] == 2
+        assert parsed["race_phase"] == PHASE_WAITING_GRID
         assert parsed["seq"] == 10
+        assert parsed["race_instance_id"] == 3
+        assert abs(parsed["track_origin_p0"][0] - 240.2) < 1e-4
         assert abs(parsed["player_car"]["pos"][0] - 245.5) < 1e-4
         assert parsed["player_car"]["boosting"] == 1
 
-        # Simula Relay do Host (Slot 1 -> Slot 3)
+        # Simula Relay do Host (Slot 1 -> Slot 3, offset 7 = flags em NetPacketV3)
         relayed = bytearray(raw)
         relayed[7] |= PKT_FLAG_RELAYED
         s1.sendto(bytes(relayed), ("127.0.0.1", p3))
@@ -169,22 +187,24 @@ def run_self_test():
         assert parsed3["origin_slot"] == 2
         assert (parsed3["flags"] & PKT_FLAG_RELAYED) != 0
 
-        # Simula comando de Largada Sincronizada F5 (3000ms)
+        # Simula disparo automatico simultaneo (PHASE_COUNTDOWN_GO, 550ms)
         start_pkt = build_packet(
             origin_slot=1,
             seq=11,
+            race_phase=PHASE_COUNTDOWN_GO,
             flags=PKT_FLAG_IN_RACE,
-            pkt_type=PKT_RACE_START_CMD,
-            cmd_id=1,
-            countdown_ms=3000,
+            launch_token=7,
+            go_remaining_ms=550,
+            track_origin_p0=track_p0,
         )
         s1.sendto(start_pkt, ("127.0.0.1", p2))
         raw_cmd, _ = s2.recvfrom(1024)
         pcmd = parse_packet(raw_cmd)
-        assert pcmd["pkt_type"] == PKT_RACE_START_CMD
-        assert pcmd["countdown_ms"] == 3000
+        assert pcmd["race_phase"] == PHASE_COUNTDOWN_GO
+        assert pcmd["launch_token"] == 7
+        assert pcmd["go_remaining_ms"] == 550
 
-        print("[OK] Self-test BeatThatNet v2 aprovado! (432 bytes, 3 slots, Relay + F5 Countdown OK)")
+        print("[OK] Self-test BeatThatNet v3 aprovado! (152 bytes, Async Zero-Lag + Auto-Sync Start OK)")
     finally:
         s1.close()
         s2.close()
@@ -200,11 +220,11 @@ def run_bot_friends(host_port, duration_sec):
     sock3.setblocking(False)
 
     host_addr = ("127.0.0.1", host_port)
-    print(f"[Sim 3P] Conectando Jogador 2 e Jogador 3 virtuais em {host_addr}...")
-    print("[Sim 3P] Entre em uma corrida no jogo para ver os 2 amigos correndo ao seu lado!")
+    print(f"[Sim 3P v3] Conectando Jogador 2 e Jogador 3 virtuais em {host_addr}...")
+    print("[Sim 3P v3] Entre em uma corrida no jogo para testar a largada automatica!")
 
     seq2, seq3 = 1, 1
-    host_car = None
+    host_pkt = None
     t0 = time.monotonic()
 
     try:
@@ -215,19 +235,21 @@ def run_bot_friends(host_port, duration_sec):
                         data, _ = s.recvfrom(1024)
                         p = parse_packet(data)
                         if p and p["origin_slot"] == 1:
-                            if (p["flags"] & PKT_FLAG_IN_RACE) and p["player_car"]["valid"]:
-                                host_car = p["player_car"]
+                            host_pkt = p
                     except BlockingIOError:
                         break
 
             t = time.monotonic() - t0
-            if host_car:
+            if host_pkt and (host_pkt["flags"] & PKT_FLAG_IN_RACE) and host_pkt["player_car"]["valid"]:
+                host_car = host_pkt["player_car"]
+                track_p0 = host_pkt["track_origin_p0"]
+                phase = PHASE_RACING_LIVE if host_pkt["race_phase"] == PHASE_RACING_LIVE else PHASE_WAITING_GRID
+
                 px, py, pz = host_car["pos"]
                 rx, ry, rz = host_car["right"]
                 fx, fy, fz = host_car["fwd"]
-                # Amigo 2 corre ~3.5m a esquerda oscilando suave na frente; Amigo 3 ~3.5m a direita
-                lead2 = 5.0 + 3.0 * math.sin(t * 1.4)
-                lead3 = 6.5 + 3.0 * math.cos(t * 1.2)
+                lead2 = (5.0 + 3.0 * math.sin(t * 1.4)) if phase == PHASE_RACING_LIVE else 0.0
+                lead3 = (6.5 + 3.0 * math.cos(t * 1.2)) if phase == PHASE_RACING_LIVE else -4.0
                 pos2 = (px - rx * 3.2 + fx * lead2, py + 0.05, pz - rz * 3.2 + fz * lead2)
                 pos3 = (px + rx * 3.2 + fx * lead3, py + 0.05, pz + rz * 3.2 + fz * lead3)
 
@@ -239,7 +261,7 @@ def run_bot_friends(host_port, duration_sec):
                     fwd=host_car["fwd"],
                     lin_vel=host_car["lin_vel"],
                     real_speed=host_car["real_speed"],
-                    boosting=1 if int(t) % 5 == 0 else 0,
+                    boosting=1 if (phase == PHASE_RACING_LIVE and int(t) % 5 == 0) else 0,
                     valid=1,
                 )
                 c3 = pack_car(
@@ -250,20 +272,20 @@ def run_bot_friends(host_port, duration_sec):
                     fwd=host_car["fwd"],
                     lin_vel=host_car["lin_vel"],
                     real_speed=host_car["real_speed"],
-                    boosting=1 if int(t + 2) % 5 == 0 else 0,
+                    boosting=1 if (phase == PHASE_RACING_LIVE and int(t + 2) % 5 == 0) else 0,
                     valid=1,
                 )
-                p2 = build_packet(2, seq2, flags=PKT_FLAG_IN_RACE, player_car_bytes=c2)
-                p3 = build_packet(3, seq3, flags=PKT_FLAG_IN_RACE, player_car_bytes=c3)
+                p2 = build_packet(2, seq2, race_phase=phase, flags=PKT_FLAG_IN_RACE, track_origin_p0=track_p0, player_car_bytes=c2)
+                p3 = build_packet(3, seq3, race_phase=phase, flags=PKT_FLAG_IN_RACE, track_origin_p0=track_p0, player_car_bytes=c3)
             else:
-                p2 = build_packet(2, seq2, flags=0)
-                p3 = build_packet(3, seq3, flags=0)
+                p2 = build_packet(2, seq2, race_phase=PHASE_MENU_LOADING, flags=0)
+                p3 = build_packet(3, seq3, race_phase=PHASE_MENU_LOADING, flags=0)
 
             seq2 += 1
             seq3 += 1
             sock2.sendto(p2, host_addr)
             sock3.sendto(p3, host_addr)
-            time.sleep(1.0 / 60.0)
+            time.sleep(1.0 / 64.0)
     finally:
         sock2.close()
         sock3.close()

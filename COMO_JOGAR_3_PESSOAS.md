@@ -1,6 +1,6 @@
 # Como Jogar de 3 Pessoas (Cada Um na Sua Tela / Seu Próprio PC)
 
-O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem tela dividida para 3 pessoas. Com o **`BeatThatMod v2.0` (`BeatThatNet UDP 60 Hz`)**, cada um dos **3 jogadores** roda o jogo no **seu próprio computador em tela cheia individual (1080p)**, enquanto o mod sincroniza os 3 carros humanos + os outros 3 bots da corrida em tempo real pela internet.
+O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem tela dividida para 3 pessoas. Com o **`BeatThatMod v3.0` (`BeatThatNet Async 64 Hz`)**, cada um dos **3 jogadores** roda o jogo no **seu próprio computador em tela cheia individual (1080p)** a 60+ FPS lisos, com conexão e largada simultânea 100% automáticas.
 
 ---
 
@@ -17,7 +17,7 @@ O **Hot Wheels: Beat That! (PC, 2007)** original não possui código de rede nem
 Com o seu Radmin VPN aberto, rode no PowerShell para embutir seu IP automaticamente nos pacotes dos amigos (e atualizar o seu jogo se o `HOT.exe` estiver fechado):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\ithan\OneDrive\Jogos\BeatThatMod\gerar_pacotes_amigos.ps1" -DeployLocal
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\BeatThatMod\gerar_pacotes_amigos.ps1" -DeployLocal
 ```
 *(Ou passe `-HostIP "26.XX.XX.XX"` se quiser fixar um IP específico.)*
 
@@ -30,17 +30,17 @@ Cada amigo só precisa **extrair o conteúdo do seu `.zip` dentro da pasta `Hot 
 
 ---
 
-## 3. Como iniciar a corrida sincronizada (sem ninguém largar antes!)
-1. Os 3 abrem o jogo (quando cada amigo entra, você ouve um bipe duplo de conexão e o console registra `>>> JOGADOR 2 CONECTADO <<<` e `>>> JOGADOR 3 CONECTADO <<<`).
+## 3. Como iniciar a corrida sincronizada (100% automático, sem F4/F5!)
+1. Os 3 abrem o jogo (quando cada amigo entra na sala do Radmin VPN, um bipe duplo curto confirma a conexão automaticamente, tanto no menu quanto dentro da corrida).
 2. Cada um vai no modo **1 Jogador → Corrida Única (Single Race)**, escolhe o carro que quiser e seleciona **exatamente a mesma Zona e a mesma Pista**.
 3. **Alinhamento automático do Grid:**
    - **Jogador 1 (Você):** vaga `P0`
    - **Jogador 2 (Amigo 1):** vaga `G1`
    - **Jogador 3 (Amigo 2):** vaga `G2`
-   - **Bots 4, 5 e 6:** sincronizados pelo PC do Jogador 1 nas vagas `G3`, `G4` e `G5`!
-4. **Largada Sincronizada (comandos do Host — Jogador 1):**
-   - **`F4`** *(sem Alt)*: **Segura/Libera o Grid** (útil se o notebook de um amigo demorar alguns segundos a mais para carregar a pista).
-   - **`F5`**: Dispara a **Largada Sincronizada `3... 2... 1... JÁ!`** com contagem sonora idêntica nos 3 computadores, soltando os 3 carros no mesmo milissegundo!
+4. **Largada Simultânea Automática:**
+   - Quem terminar a introdução e o `"3... 2... 1... GO!"` primeiro fica automaticamente alinhado no grid esperando os outros amigos online terminarem de carregar a mesma pista.
+   - Assim que todos terminam o `"3... 2... 1... GO!"`, o mod dispara um **`"BEEP — JÁ!"`** curto e **solta todos os carros juntos no mesmo milissegundo**, sem precisar apertar `F4` nem `F5`!
+   - *(Opcional: se um amigo ficou AFK no menu e os outros dois quiserem correr sem esperar os 15s de timeout, basta apertar **`Tab`** para largar na hora.)*
 
 ---
 
@@ -48,6 +48,6 @@ Cada amigo só precisa **extrair o conteúdo do seu `.zip` dentro da pasta `Hot 
 Quer testar no seu PC antes de chamar os amigos? Com o jogo aberto em uma corrida, rode em outro terminal:
 
 ```powershell
-C:\Users\ithan\OneDrive\Jogos\.venv\Scripts\python.exe "C:\Users\ithan\OneDrive\Jogos\BeatThatMod\tools\test_mp_3p_sim.py" --bot-friends
+python ".\BeatThatMod\tools\test_mp_3p_sim.py" --bot-friends
 ```
 Ele conecta um **Jogador 2** e um **Jogador 3** virtuais via UDP (`127.0.0.1:27888`) correndo ao seu lado em tempo real.

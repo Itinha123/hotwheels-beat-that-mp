@@ -7,7 +7,8 @@
 
 struct ModConfig {
     // [General]
-    bool  enableDebugConsole = true;
+    bool  enableDebugConsole = false;
+    bool  enableTelemetryLog = false;
     int   reloadKey          = VK_F9;
     int   loopSleepMs        = 16;
 
@@ -59,21 +60,23 @@ struct ModConfig {
     float maxStatsTopSpeed  = 96.0f;
     float maxStatsDownforce = 6.0f;
 
-    // [Multiplayer] (3 Jogadores em 3 PCs / Telas Individuais via UDP)
-    bool        mpEnabled           = true;
-    int         mpPlayerSlot        = 1;     // 1 = Host (Jogador 1), 2 = Jogador 2, 3 = Jogador 3
-    int         mpPort              = 27888; // Porta UDP padrao da sala
-    int         mpLocalPort         = 0;     // 0 = usa mpPort
-    std::string mpHostIP            = "";    // IP Radmin/Tailscale do Jogador 1 (preencher nos PCs 2 e 3)
-    std::string mpPeer1IP           = "";    // Opcional: IP direto extra
-    std::string mpPeer2IP           = "";    // Opcional: IP direto extra
-    bool        mpAutoDiscovery     = true;  // Descoberta automatica via broadcast UDP (Radmin VPN / LAN)
-    bool        mpSyncRemainingBots = true;  // Host sincroniza os outros 3 bots da corrida
-    bool        mpAutoGridSwap      = true;  // Posiciona J1=P0, J2=G1, J3=G2 sem sobreposicao na largada
-    bool        mpAudioAlerts       = true;  // Bipes sonoros ao conectar amigo e na largada 3-2-1-JA
-    int         mpSyncStartKey      = VK_F5; // 116 = F5 (Largada Sincronizada 3-2-1-JA!)
-    int         mpHoldGateKey       = VK_F4; // 115 = F4 sem Alt (Segurar/Liberar espera na largada)
-    float       mpSmoothingRate     = 22.0f; // Suavizacao exponencial dos carros remotos
+    // [Multiplayer] (3 Jogadores em 3 PCs / Telas Individuais via UDP Assincrono v3.0)
+    bool        mpEnabled              = true;
+    int         mpPlayerSlot           = 1;     // 1 = Host (Jogador 1), 2 = Jogador 2, 3 = Jogador 3
+    int         mpPort                 = 27888; // Porta UDP padrao da sala
+    int         mpLocalPort            = 0;     // 0 = usa mpPort
+    std::string mpHostIP               = "";    // IP Radmin/Tailscale do Jogador 1 (opcional no Radmin)
+    std::string mpPeer1IP              = "";    // Opcional: IP direto extra
+    std::string mpPeer2IP              = "";    // Opcional: IP direto extra
+    bool        mpAutoDiscovery        = true;  // Descoberta automatica continua (Menu + Corrida)
+    bool        mpAutoSyncStart        = true;  // Largada simultanea 100% automatica quando todos carregam!
+    float       mpAutoStartMaxWaitSec  = 15.0f; // Timeout de seguranca apos o GO caso 1 amigo fique no menu
+    bool        mpSyncRemainingBots    = false; // Desativado na v3.0 para zero stutter no PhysX
+    bool        mpAutoGridSwap         = true;  // Posiciona J1=P0, J2=G1, J3=G2 sem sobreposicao na largada
+    bool        mpAudioAlerts          = true;  // Bipes curtos ao conectar amigo e no disparo simultaneo
+    int         mpSyncStartKey         = VK_F5; // Opcional (Tab ou F5 pula espera se amigo estiver AFK)
+    int         mpHoldGateKey          = VK_F4; // Legado (substituido por AutoSyncStart automatico)
+    float       mpSmoothingRate        = 22.0f; // Suavizacao exponencial de orientacao dos carros remotos
 
     // [Unlocks] (Desbloqueio automatico de todos os carros, pinturas, pistas e 781 Rodas de Fogo)
     bool        unlockAllEnabled    = true;
@@ -107,7 +110,10 @@ public:
         }
 
         ModConfig c{};
-        c.enableDebugConsole = ReadBool("General", "EnableDebugConsole", c.enableDebugConsole);
+        // OpenDebugConsole substitui EnableDebugConsole para desativar conhost.exe automaticamente
+        // mesmo em arquivos BeatThatMod.ini antigos dos amigos (eliminando travamentos de FPS!)
+        c.enableDebugConsole = ReadBool("General", "OpenDebugConsole", c.enableDebugConsole);
+        c.enableTelemetryLog = ReadBool("General", "EnableTelemetryLog", c.enableTelemetryLog);
         c.reloadKey          = ReadInt("General", "ReloadKey", c.reloadKey);
         c.loopSleepMs        = ReadInt("General", "LoopSleepMs", c.loopSleepMs);
         if (c.loopSleepMs < 4) c.loopSleepMs = 4;
@@ -167,13 +173,15 @@ public:
         c.mpHostIP            = ReadString("Multiplayer", "HostIP", c.mpHostIP);
         c.mpPeer1IP           = ReadString("Multiplayer", "Peer1IP", c.mpPeer1IP);
         c.mpPeer2IP           = ReadString("Multiplayer", "Peer2IP", c.mpPeer2IP);
-        c.mpAutoDiscovery     = ReadBool("Multiplayer", "AutoDiscoveryBroadcast", c.mpAutoDiscovery);
-        c.mpSyncRemainingBots = ReadBool("Multiplayer", "SyncRemainingBots", c.mpSyncRemainingBots);
-        c.mpAutoGridSwap      = ReadBool("Multiplayer", "AutoGridSwap", c.mpAutoGridSwap);
-        c.mpAudioAlerts       = ReadBool("Multiplayer", "AudioAlerts", c.mpAudioAlerts);
-        c.mpSyncStartKey      = ReadInt("Multiplayer", "SyncStartKey", c.mpSyncStartKey);
-        c.mpHoldGateKey       = ReadInt("Multiplayer", "HoldGateKey", c.mpHoldGateKey);
-        c.mpSmoothingRate     = ReadFloat("Multiplayer", "SmoothingRate", c.mpSmoothingRate);
+        c.mpAutoDiscovery        = ReadBool("Multiplayer", "AutoDiscoveryBroadcast", c.mpAutoDiscovery);
+        c.mpAutoSyncStart        = ReadBool("Multiplayer", "AutoSyncStart", c.mpAutoSyncStart);
+        c.mpAutoStartMaxWaitSec  = ReadFloat("Multiplayer", "AutoStartMaxWaitSec", c.mpAutoStartMaxWaitSec);
+        c.mpSyncRemainingBots    = ReadBool("Multiplayer", "SyncRemainingBots", c.mpSyncRemainingBots);
+        c.mpAutoGridSwap         = ReadBool("Multiplayer", "AutoGridSwap", c.mpAutoGridSwap);
+        c.mpAudioAlerts          = ReadBool("Multiplayer", "AudioAlerts", c.mpAudioAlerts);
+        c.mpSyncStartKey         = ReadInt("Multiplayer", "SyncStartKey", c.mpSyncStartKey);
+        c.mpHoldGateKey          = ReadInt("Multiplayer", "HoldGateKey", c.mpHoldGateKey);
+        c.mpSmoothingRate        = ReadFloat("Multiplayer", "SmoothingRate", c.mpSmoothingRate);
 
         c.unlockAllEnabled    = ReadBool("Unlocks", "UnlockAllCarsAndTracks", c.unlockAllEnabled);
         c.unlockFlameWheels   = ReadInt("Unlocks", "FlameWheels", c.unlockFlameWheels);
@@ -192,7 +200,7 @@ public:
             "  AirControl=%d (Pitch=%.2f Roll=%.2f MaxAngVel=%.2f)\n"
             "  AI=%d (ReduceRB=%d RBScale=%.2f AlwaysApex=%d)\n"
             "  MaxStats=%d (Accel=%.2f MaxSpd=%.2f Downforce=%.2f ToggleKey=%d)\n"
-            "  Multiplayer=%d (Slot=J%d Port=%d HostIP='%s' SyncBots=%d GridSwap=%d)\n"
+            "  Multiplayer=%d (Slot=J%d Port=%d HostIP='%s' AutoSyncStart=%d MaxWait=%.0fs GridSwap=%d)\n"
             "  Unlocks=%d (AllCarsAndTracks=%d FlameWheels=%d)\n",
             m_iniPath.c_str(),
             c.physicsEnabled ? 1 : 0, c.gripMultiplier, c.accelMultiplier, c.topSpeedMultiplier, c.steeringMultiplier,
@@ -201,7 +209,7 @@ public:
             c.aiEnabled ? 1 : 0, c.reduceRubberBanding ? 1 : 0, c.rubberBandScale, c.alwaysEnsureOptimalApex ? 1 : 0,
             c.maxStatsEnabled ? 1 : 0, c.maxStatsAccel, c.maxStatsTopSpeed, c.maxStatsDownforce, c.maxStatsToggleKey,
             c.mpEnabled ? 1 : 0, c.mpPlayerSlot, c.mpPort, c.mpHostIP.c_str(),
-            c.mpSyncRemainingBots ? 1 : 0, c.mpAutoGridSwap ? 1 : 0,
+            c.mpAutoSyncStart ? 1 : 0, c.mpAutoStartMaxWaitSec, c.mpAutoGridSwap ? 1 : 0,
             c.unlockAllEnabled ? 1 : 0, c.unlockAllEnabled ? 1 : 0, c.unlockFlameWheels
         );
     }

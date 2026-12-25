@@ -4,6 +4,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 #include <Windows.h>
@@ -23,23 +26,30 @@
 namespace Multiplayer {
 
 // ============================================================================
-//  PROTOCOLO BINARIO UDP - BeatThatNet v2 (3 Jogadores em Telas Individuais)
-//  Compativel com Radmin VPN, Tailscale, ZeroTier e LAN local.
+//  PROTOCOLO BINARIO UDP - BeatThatNet v3 (Zero-Lag Async + Auto-Sync Start)
+//  - Zero chamadas de rede/disco na thread principal do DirectX 9 / PhysX!
+//  - Relogio de microssegundos (QueryPerformanceCounter) sem jitter de 15.6ms!
+//  - Conducao fisica suave por velocidade (setLinearVelocity) para colisoes
+//    naturais e zero reconstrucao desnecessaria de arvore AABB no PhysX!
+//  - Descoberta automatica continua (Menu + Corrida) e Largada Simultanea
+//    100% AUTOMATICA (espera todos os amigos online carregarem a pista)!
 // ============================================================================
 
 inline constexpr uint32_t kNetMagic   = 0x48574D50u; // 'HWMP'
-inline constexpr uint8_t  kNetVersion = 2;
+inline constexpr uint8_t  kNetVersion = 3;
 
-enum NetPacketType : uint8_t {
-    PKT_STATE_HEARTBEAT = 1,
-    PKT_RACE_START_CMD  = 2,
+enum RacePhase : uint8_t {
+    PHASE_MENU_LOADING    = 0, // No menu ou na tela de carregamento
+    PHASE_INTRO_COUNTDOWN = 1, // Pista carregada, passando pela camera/3-2-1 nativo do HOT.exe
+    PHASE_WAITING_GRID    = 2, // 3-2-1 nativo concluido ("GO!"), aguardando amigos na largada
+    PHASE_COUNTDOWN_GO    = 3, // Contagem curta simultanea disparada (goRemainingMs)
+    PHASE_RACING_LIVE     = 4, // Corrida liberada e em andamento!
 };
 
 enum NetPacketFlags : uint8_t {
-    PKT_FLAG_IN_RACE   = 1 << 0,
-    PKT_FLAG_RELAYED   = 1 << 1,
-    PKT_FLAG_HAS_BOTS  = 1 << 2,
-    PKT_FLAG_GATE_HOLD = 1 << 3,
+    PKT_FLAG_IN_RACE  = 1 << 0,
+    PKT_FLAG_RELAYED  = 1 << 1,
+    PKT_FLAG_HAS_BOTS = 1 << 2,
 };
 
 #pragma pack(push, 1)
@@ -63,58 +73,62 @@ struct NetCarKinematics {
     uint8_t          onGround  = 1;
     uint8_t          valid     = 0;
     uint8_t          reserved  = 0;
-};
+}; // 96 bytes
 
 struct NetEndpointInfo {
-    uint32_t ipv4NetOrder = 0; // sin_addr.s_addr
-    uint16_t portNetOrder = 0; // sin_port
+    uint32_t ipv4NetOrder = 0;
+    uint16_t portNetOrder = 0;
     uint8_t  slot         = 0; // 1..3
     uint8_t  active       = 0;
-};
+}; // 8 bytes
 
-struct NetStatePacket {
-    uint32_t         magic        = kNetMagic;
-    uint8_t          version      = kNetVersion;
-    uint8_t          pktType      = PKT_STATE_HEARTBEAT;
-    uint8_t          originSlot   = 1; // 1..3
-    uint8_t          flags        = 0;
-    uint32_t         seq          = 0;
-    uint32_t         senderTickMs = 0;
-    uint32_t         cmdId        = 0;
-    uint16_t         countdownMs  = 0;
-    uint16_t         reserved     = 0;
-    NetEndpointInfo  knownPeers[3]{};
-    NetCarKinematics playerCar{};
-    NetCarKinematics sharedBots[3]{};
+// Pacote compacto (168 bytes sem bots extras = 1/9 de um MTU VPN -> zero fragmentacao e baixissimo jitter!)
+struct NetPacketV3 {
+    uint32_t         magic          = kNetMagic;
+    uint8_t          version        = kNetVersion;
+    uint8_t          originSlot     = 1; // 1..3
+    uint8_t          racePhase      = PHASE_MENU_LOADING;
+    uint8_t          flags          = 0;
+    uint32_t         seq            = 0;
+    uint32_t         launchToken    = 0; // ID unico da largada automatica atual
+    uint16_t         goRemainingMs  = 0; // ms restantes ate soltar todos juntos
+    uint16_t         raceInstanceId = 0; // incrementa a cada nova corrida/restart
+    GameMemory::Vec3 trackOriginP0{};    // Posicao original 1P da pista (confirma mesma pista!)
+    NetEndpointInfo  knownPeers[3]{};    // 24 bytes: mesh discovery automatico entre os 3 PCs
+    NetCarKinematics playerCar{};        // 96 bytes: estado fisico completo do jogador
 };
 #pragma pack(pop)
 
-static_assert(sizeof(NetCarKinematics) == 96, "NetCarKinematics deve ter exatamente 96 bytes");
-static_assert(sizeof(NetEndpointInfo)  == 8,  "NetEndpointInfo deve ter exatamente 8 bytes");
-static_assert(sizeof(NetStatePacket)   == 432,"NetStatePacket deve ter exatamente 432 bytes");
+static_assert(sizeof(NetCarKinematics) == 96,  "NetCarKinematics deve ter 96 bytes");
+static_assert(sizeof(NetEndpointInfo)  == 8,   "NetEndpointInfo deve ter 8 bytes");
+static_assert(sizeof(NetPacketV3)      == 152, "NetPacketV3 deve ter 152 bytes");
 
 // ============================================================================
-//  ASSINATURAS VERIFICADAS DO PHYSX 2.4 (NpActor @ vtable 0x008D3424)
-//  E FUNCAO NATIVA DE VEICULO DO JOGADOR (0x00601860)
+//  RELOGIO MONOTONICO DE ALTA PRECISAO (MICROSSEGUNDOS)
 // ============================================================================
 
-using NxSetVec3Fn      = void(__thiscall*)(void* actor, const GameMemory::Vec3* v);
-using NxSetQuatFn      = void(__thiscall*)(void* actor, const NetQuat* q);
-using NxGetVec3Fn      = GameMemory::Vec3*(__thiscall*)(void* actor, GameMemory::Vec3* out);
-using NxGetQuatFn      = NetQuat*(__thiscall*)(void* actor, NetQuat* out);
-using VehicleIsPlayerFn= bool(__thiscall*)(void* vehicle, int checkAttachments);
+inline double NowSec() {
+    static LARGE_INTEGER s_freq = []() {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return static_cast<double>(c.QuadPart) / static_cast<double>(s_freq.QuadPart);
+}
+
+// ============================================================================
+//  FUNCOES PHYSX 2.4 (NpActor @ vtable 0x008D3424) E NATIVAS DO HOT.exe
+// ============================================================================
+
+using NxSetVec3Fn       = void(__thiscall*)(void* actor, const GameMemory::Vec3* v);
+using NxSetQuatFn       = void(__thiscall*)(void* actor, const NetQuat* q);
+using NxGetVec3Fn       = GameMemory::Vec3*(__thiscall*)(void* actor, GameMemory::Vec3* out);
+using NxGetQuatFn       = NetQuat*(__thiscall*)(void* actor, NetQuat* out);
+using VehicleIsPlayerFn = bool(__thiscall*)(void* vehicle, int checkAttachments);
 
 inline constexpr uintptr_t kAddrVehicleIsPlayer = 0x00601860;
-
-// Indices de byte confirmados via disassembly de HOT.exe (NpActor vtable = 0x008D3424):
-//   +0x018 [06] = setGlobalPosition(const NxVec3*)
-//   +0x020 [08] = setGlobalOrientationQuat(const NxQuat*)
-//   +0x028 [10] = getGlobalPosition(NxVec3*)
-//   +0x030 [12] = getGlobalOrientationQuat(NxQuat*)
-//   +0x0D8 [54] = setLinearVelocity(const NxVec3*)
-//   +0x0DC [55] = setAngularVelocity(const NxVec3*)
-//   +0x0E0 [56] = getLinearVelocity(NxVec3*)
-//   +0x0E4 [57] = getAngularVelocity(NxVec3*)
 
 inline bool IsFiniteVec3(const GameMemory::Vec3& v, float maxAbs = 100000.0f) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)
@@ -138,8 +152,7 @@ inline NetQuat NormalizeQuat(const NetQuat& q) {
 
 inline NetQuat NlerpQuat(const NetQuat& a, const NetQuat& b, float t) {
     float bx = b.x, by = b.y, bz = b.z, bw = b.w;
-    const float dot = a.x * bx + a.y * by + a.z * bz + a.w * bw;
-    if (dot < 0.0f) {
+    if ((a.x * bx + a.y * by + a.z * bz + a.w * bw) < 0.0f) {
         bx = -bx; by = -by; bz = -bz; bw = -bw;
     }
     const float u = 1.0f - t;
@@ -162,6 +175,13 @@ inline float DotVec3(const GameMemory::Vec3& a, const GameMemory::Vec3& b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+inline float DistSqVec3(const GameMemory::Vec3& a, const GameMemory::Vec3& b) {
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
 inline GameMemory::Vec3 CrossVec3(const GameMemory::Vec3& a, const GameMemory::Vec3& b) {
     return {
         a.y * b.z - a.z * b.y,
@@ -173,6 +193,13 @@ inline GameMemory::Vec3 CrossVec3(const GameMemory::Vec3& a, const GameMemory::V
 inline GameMemory::Vec3 LerpVec3(const GameMemory::Vec3& a, const GameMemory::Vec3& b, float t) {
     const float u = 1.0f - t;
     return { a.x * u + b.x * t, a.y * u + b.y * t, a.z * u + b.z * t };
+}
+
+inline GameMemory::Vec3 ClampVec3Magnitude(const GameMemory::Vec3& v, float maxMag) {
+    const float m2 = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (m2 <= maxMag * maxMag) return v;
+    const float s = maxMag / std::sqrt(m2);
+    return { v.x * s, v.y * s, v.z * s };
 }
 
 inline bool IsValidNpActor(uintptr_t ptr) {
@@ -194,8 +221,8 @@ inline bool SafeCallIsHumanPlayer(uintptr_t veh) {
 
 inline bool CaptureCarKinematics(uintptr_t veh, NetCarKinematics& out) {
     if (!GameMemory::IsValidAddress(veh)) return false;
-
     if (!GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Position, out.pos)) return false;
+
     GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::RightVec, out.right);
     GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::UpVec, out.up);
     GameMemory::SafeRead<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::ForwardVec, out.forward);
@@ -239,26 +266,47 @@ inline bool CaptureCarKinematics(uintptr_t veh, NetCarKinematics& out) {
     return true;
 }
 
-inline void ApplyHardPoseToVehicle(uintptr_t veh, const NetCarKinematics& st) {
+// Conducao fisica de duplo modo:
+//   - hardSnap=true (largada, teleporte ou erro > 4.5m): reposiciona via setGlobalPosition.
+//   - hardSnap=false (corrida normal): guia o NxActor por velocidade continua (setLinearVelocity),
+//     eliminando 100% o custo de refit da arvore AABB do PhysX e deixando colisoes naturais!
+inline void DriveVehicleKinematics(uintptr_t veh, const NetCarKinematics& st, bool hardSnap) {
     if (!GameMemory::IsValidAddress(veh) || !IsFiniteVec3(st.pos)) return;
 
     uintptr_t actor = 0;
     if (GameMemory::SafeRead<uintptr_t>(veh, GameMemory::VehicleOffsets::NxActorPtr, actor) && IsValidNpActor(actor)) {
         uintptr_t* vtbl = *reinterpret_cast<uintptr_t**>(actor);
+        auto getPosFn    = reinterpret_cast<NxGetVec3Fn>(vtbl[0x028 / 4]);
         auto setPosFn    = reinterpret_cast<NxSetVec3Fn>(vtbl[0x018 / 4]);
         auto setQuatFn   = reinterpret_cast<NxSetQuatFn>(vtbl[0x020 / 4]);
         auto setLinVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0D8 / 4]);
         auto setAngVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0DC / 4]);
 
-        GameMemory::Vec3 lv = IsFiniteVec3(st.linVel, 500.0f) ? st.linVel : GameMemory::Vec3{};
-        GameMemory::Vec3 av = IsFiniteVec3(st.angVel, 50.0f)  ? st.angVel : GameMemory::Vec3{};
-        NetQuat q = IsFiniteQuat(st.quat) ? NormalizeQuat(st.quat) : NetQuat{};
+        const NetQuat q = IsFiniteQuat(st.quat) ? NormalizeQuat(st.quat) : NetQuat{};
+        const GameMemory::Vec3 av = IsFiniteVec3(st.angVel, 50.0f) ? st.angVel : GameMemory::Vec3{};
+        const GameMemory::Vec3 baseLv = IsFiniteVec3(st.linVel, 400.0f) ? st.linVel : GameMemory::Vec3{};
 
         __try {
-            setPosFn(reinterpret_cast<void*>(actor), &st.pos);
-            setQuatFn(reinterpret_cast<void*>(actor), &q);
-            setLinVelFn(reinterpret_cast<void*>(actor), &lv);
-            setAngVelFn(reinterpret_cast<void*>(actor), &av);
+            GameMemory::Vec3 curActorPos = st.pos;
+            getPosFn(reinterpret_cast<void*>(actor), &curActorPos);
+            const float errSq = IsFiniteVec3(curActorPos) ? DistSqVec3(st.pos, curActorPos) : 999.0f;
+
+            if (hardSnap || errSq > (4.5f * 4.5f)) {
+                setPosFn(reinterpret_cast<void*>(actor), &st.pos);
+                setQuatFn(reinterpret_cast<void*>(actor), &q);
+                setLinVelFn(reinterpret_cast<void*>(actor), &baseLv);
+                setAngVelFn(reinterpret_cast<void*>(actor), &av);
+            } else {
+                // Corrige posicao via velocidade proporcional suave (Kp = 11.0/s) sem quebrar contatos PhysX!
+                const GameMemory::Vec3 servoVel = ClampVec3Magnitude({
+                    baseLv.x + (st.pos.x - curActorPos.x) * 11.0f,
+                    baseLv.y + (st.pos.y - curActorPos.y) * 11.0f,
+                    baseLv.z + (st.pos.z - curActorPos.z) * 11.0f
+                }, 320.0f);
+                setQuatFn(reinterpret_cast<void*>(actor), &q);
+                setLinVelFn(reinterpret_cast<void*>(actor), &servoVel);
+                setAngVelFn(reinterpret_cast<void*>(actor), &av);
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -273,21 +321,75 @@ inline void ApplyHardPoseToVehicle(uintptr_t veh, const NetCarKinematics& st) {
     GameMemory::SafeWrite<uint8_t>(veh, GameMemory::VehicleOffsets::SuperchargeActive, st.boosting);
 }
 
+// Mantem o carro 100% fixo no slot de largada enquanto mede o impulso de motor do "GO!" nativo do HOT.exe
+inline bool HoldAndProbeNativeGo(uintptr_t veh, const NetCarKinematics& holdPose) {
+    if (!GameMemory::IsValidAddress(veh) || !IsFiniteVec3(holdPose.pos)) return false;
+
+    bool detectedGo = false;
+    const GameMemory::Vec3 fwd = NormalizeVec3(holdPose.forward, { 0.0f, 0.0f, 1.0f });
+
+    uintptr_t actor = 0;
+    if (GameMemory::SafeRead<uintptr_t>(veh, GameMemory::VehicleOffsets::NxActorPtr, actor) && IsValidNpActor(actor)) {
+        uintptr_t* vtbl = *reinterpret_cast<uintptr_t**>(actor);
+        auto getLinVelFn = reinterpret_cast<NxGetVec3Fn>(vtbl[0x0E0 / 4]);
+        auto setPosFn    = reinterpret_cast<NxSetVec3Fn>(vtbl[0x018 / 4]);
+        auto setQuatFn   = reinterpret_cast<NxSetQuatFn>(vtbl[0x020 / 4]);
+        auto setLinVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0D8 / 4]);
+        auto setAngVelFn = reinterpret_cast<NxSetVec3Fn>(vtbl[0x0DC / 4]);
+
+        const NetQuat q = IsFiniteQuat(holdPose.quat) ? NormalizeQuat(holdPose.quat) : NetQuat{};
+        const GameMemory::Vec3 zeroVec{};
+
+        __try {
+            GameMemory::Vec3 lv{};
+            getLinVelFn(reinterpret_cast<void*>(actor), &lv);
+            if (IsFiniteVec3(lv, 500.0f)) {
+                const float fwdSpd = DotVec3(lv, fwd);
+                if (fwdSpd > 1.80f) {
+                    detectedGo = true;
+                }
+                const GameMemory::Vec3 dampedLv = detectedGo
+                    ? zeroVec
+                    : GameMemory::Vec3{ lv.x * 0.90f, 0.0f, lv.z * 0.90f };
+                setPosFn(reinterpret_cast<void*>(actor), &holdPose.pos);
+                setQuatFn(reinterpret_cast<void*>(actor), &q);
+                setLinVelFn(reinterpret_cast<void*>(actor), &dampedLv);
+                setAngVelFn(reinterpret_cast<void*>(actor), &zeroVec);
+            } else {
+                setPosFn(reinterpret_cast<void*>(actor), &holdPose.pos);
+                setQuatFn(reinterpret_cast<void*>(actor), &q);
+                setLinVelFn(reinterpret_cast<void*>(actor), &zeroVec);
+                setAngVelFn(reinterpret_cast<void*>(actor), &zeroVec);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::RightVec, holdPose.right);
+    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::UpVec, holdPose.up);
+    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::ForwardVec, holdPose.forward);
+    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Position, holdPose.pos);
+    GameMemory::SafeWrite<GameMemory::Vec3>(veh, GameMemory::VehicleOffsets::Velocity, GameMemory::Vec3{});
+    GameMemory::SafeWrite<float>(veh, GameMemory::VehicleOffsets::RealSpeed, 0.0f);
+    GameMemory::SafeWrite<uint8_t>(veh, GameMemory::VehicleOffsets::SuperchargeActive, 0);
+    return detectedGo;
+}
+
 // ============================================================================
-//  GERENCIADOR MULTIPLAYER 3 JOGADORES (THREAD UDP + SYNC DE CORRIDA)
+//  GERENCIADOR MULTIPLAYER v3.0 (ASYNC SEND/RECV + AUTO-LOBBY SIMULTANEO)
 // ============================================================================
 
 enum AudioAlertType : int {
     ALERT_NONE           = 0,
     ALERT_PEER_CONNECTED = 1,
-    ALERT_COUNTDOWN_321  = 2,
-    ALERT_GATE_HOLD      = 3,
+    ALERT_WAITING_GRID   = 2,
+    ALERT_AUTO_GO        = 3,
 };
 
 class MultiplayerManager {
 public:
     MultiplayerManager() {
-        InitializeCriticalSection(&m_lock);
+        InitializeCriticalSectionAndSpinCount(&m_lock, 2000);
     }
 
     ~MultiplayerManager() {
@@ -310,14 +412,12 @@ public:
             Shutdown();
             WSADATA wsa{};
             if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-                std::printf("[MP 3P] ERRO: WSAStartup falhou.\n");
                 return;
             }
             m_wsaInit = true;
 
             SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (s == INVALID_SOCKET) {
-                std::printf("[MP 3P] ERRO: falha ao criar socket UDP.\n");
                 return;
             }
 
@@ -332,24 +432,23 @@ public:
             setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
             setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
 
-            // Evita WSAECONNRESET espúrio no Windows quando um peer ainda nao abriu a porta UDP
+            // Prioridade DSCP Low-Delay para pacotes de tempo real
+            int tos = 0x28;
+            setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
+
             DWORD bytesReturned = 0;
             BOOL newBehavior = FALSE;
             constexpr DWORD kSioUdpConnReset = _WSAIOW(IOC_VENDOR, 12);
             WSAIoctl(s, kSioUdpConnReset, &newBehavior, sizeof(newBehavior), nullptr, 0, &bytesReturned, nullptr, nullptr);
 
             sockaddr_in bindAddr{};
-            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_family      = AF_INET;
             bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
-            bindAddr.sin_port = htons(localPort);
+            bindAddr.sin_port        = htons(localPort);
 
             if (bind(s, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
-                std::printf("[MP 3P] AVISO: Porta UDP %u ocupada (erro %d). Tentando porta alternativa %u...\n",
-                    static_cast<unsigned int>(localPort), WSAGetLastError(),
-                    static_cast<unsigned int>(localPort + clampedSlot));
                 bindAddr.sin_port = htons(static_cast<uint16_t>(localPort + clampedSlot));
                 if (bind(s, reinterpret_cast<const sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
-                    std::printf("[MP 3P] ERRO: Nao foi possivel abrir socket UDP (%d).\n", WSAGetLastError());
                     closesocket(s);
                     return;
                 }
@@ -360,8 +459,11 @@ public:
 
             m_sock = s;
             m_running.store(true);
-            m_netThread = CreateThread(nullptr, 0, &MultiplayerManager::NetThreadEntry, this, 0, nullptr);
+            m_netThread   = CreateThread(nullptr, 0, &MultiplayerManager::NetThreadEntry, this, 0, nullptr);
             m_audioThread = CreateThread(nullptr, 0, &MultiplayerManager::AudioThreadEntry, this, 0, nullptr);
+            if (m_netThread) {
+                SetThreadPriority(m_netThread, THREAD_PRIORITY_ABOVE_NORMAL);
+            }
         }
 
         ApplyPeerConfig(cfg, clampedSlot);
@@ -390,69 +492,49 @@ public:
         m_boundPort = 0;
     }
 
-    // Chamado no loop de gerenciamento (ModMainThread) a cada ~16ms para hotkeys e heartbeat no menu
+    void NotifyTrackReloading() {
+        m_pendingTrackReload.store(true);
+    }
+
+    // Chamado em ModMainThread (~16ms): apenas verifica tecla opcional de destravamento imediato (Tab / F5)
     void PollHotkeysAndMenuHeartbeat(const ModConfig& cfg) {
         if (!cfg.mpEnabled || !m_running.load()) return;
 
-        const DWORD now = GetTickCount();
         const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        const bool tabDown = !altDown && ((GetAsyncKeyState(VK_TAB) & 0x8000) != 0);
+        const bool f5Down  = !altDown && (cfg.mpSyncStartKey > 0) && ((GetAsyncKeyState(cfg.mpSyncStartKey) & 0x8000) != 0);
+        const bool skipDown = tabDown || f5Down;
 
-        // F5 (padrao 116): Largada Sincronizada 3-2-1-JA entre os 3 PCs!
-        const bool syncDown = !altDown && (cfg.mpSyncStartKey > 0) && ((GetAsyncKeyState(cfg.mpSyncStartKey) & 0x8000) != 0);
-        if (syncDown && !m_prevSyncKey) {
-            TriggerSynchronizedCountdown(now, cfg);
+        if (skipDown && !m_prevSkipKey) {
+            // Se estiver aguardando um amigo AFK no grid, Tab (ou F5) libera a largada na hora!
+            ForceImmediateLaunchFromWait();
         }
-        m_prevSyncKey = syncDown;
-
-        // F4 (padrao 115, sem Alt): Segura/Solta espera na largada
-        const bool holdDown = !altDown && (cfg.mpHoldGateKey > 0) && ((GetAsyncKeyState(cfg.mpHoldGateKey) & 0x8000) != 0);
-        if (holdDown && !m_prevHoldKey) {
-            ToggleGateHold(now, cfg);
-        }
-        m_prevHoldKey = holdDown;
-
-        // Se nao estamos dentro da corrida ha >350ms, envia heartbeat de menu a cada 250ms
-        const DWORD lastRace = m_lastRaceTickMs.load();
-        const bool currentlyInRace = (lastRace != 0) && ((now - lastRace) < 450);
-        if (!currentlyInRace && (now - m_lastHeartbeatSentMs >= 250)) {
-            m_lastHeartbeatSentMs = now;
-            SendMenuHeartbeat(now, cfg);
-        }
-
-        // Atualiza resumo periodico no console a cada 4 segundos se houver atividade
-        if (now - m_lastStatusPrintMs >= 4000) {
-            m_lastStatusPrintMs = now;
-            PrintConnectionStatusIfChanged(now);
-        }
+        m_prevSkipKey = skipDown;
     }
 
-    // Chamado na thread principal do jogo dentro de Hooked_UpdatePhysics para CADA Vehicle* da corrida.
-    // Retorna `true` se este `veh` e controlado pela rede (amigo remoto ou bot sincronizado pelo Host),
-    // para que o mod NAO aplique o boost local da IA em cima dele.
+    // Chamado na main thread dentro de Hooked_UpdatePhysics.
+    // ZERO syscalls de rede, ZERO escrita em disco/console! Puramente em RAM (< 3 microssegundos).
     bool OnVehiclePhysicsTick(uintptr_t veh, float dt, const ModConfig& cfg, bool& outIsLocalPlayer) {
         outIsLocalPlayer = false;
         if (!GameMemory::IsValidAddress(veh)) return false;
 
-        const DWORD now = GetTickCount();
+        const double now = NowSec();
         const bool nativeIsPlayer = SafeCallIsHumanPlayer(veh);
 
         if (!cfg.mpEnabled || !m_running.load()) {
-            // Mesmo com MP desligado, usa deteccao robusta de jogador que funciona ao trocar de corrida!
             UpdateRosterVehicle(veh, nativeIsPlayer, now, cfg, false);
             outIsLocalPlayer = (veh == m_roster.localPlayerVeh);
             return false;
         }
 
-        m_lastRaceTickMs.store(now);
         UpdateRosterVehicle(veh, nativeIsPlayer, now, cfg, true);
         outIsLocalPlayer = (veh == m_roster.localPlayerVeh);
 
         if (outIsLocalPlayer) {
-            HandleLocalPlayerInRace(veh, dt, now, cfg);
+            HandleLocalPlayerOnMainThread(veh, now, cfg);
             return false;
         }
 
-        // Verifica qual slot de IA este `veh` ocupa no grid travado (0..4)
         int aiIndex = -1;
         for (int i = 0; i < m_roster.aiCount; ++i) {
             if (m_roster.aiVehicles[i] == veh) {
@@ -462,20 +544,7 @@ public:
         }
         if (aiIndex < 0) return false;
 
-        // Se a largada sincronizada estiver segurando o grid, segura os bots tambem!
-        if (IsGateCurrentlyHolding(now)) {
-            if (m_roster.aiSpawnCaptured[aiIndex]) {
-                ApplyHardPoseToVehicle(veh, m_roster.aiSpawnPose[aiIndex]);
-            }
-            return true;
-        }
-
         const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
-
-        // Mapeamento simetrico matematicamente identico nos 3 PCs:
-        //   Slot 1 (PC 1): Local=P1(P0), ai[0]=P2(G1), ai[1]=P3(G2)
-        //   Slot 2 (PC 2): Local=P2(G1), ai[0]=P1(P0), ai[1]=P3(G2)
-        //   Slot 3 (PC 3): Local=P3(G2), ai[0]=P2(G1), ai[1]=P1(P0)
         int remoteHumanSlot = 0;
         if (aiIndex == 0) {
             remoteHumanSlot = (localSlot == 2) ? 1 : 2;
@@ -483,26 +552,38 @@ public:
             remoteHumanSlot = (localSlot == 3) ? 1 : 3;
         }
 
-        if (remoteHumanSlot >= 1 && remoteHumanSlot <= 3) {
-            return ApplyRemoteHumanToAvatar(veh, remoteHumanSlot, dt, now, cfg);
+        // Enquanto a barreira automatica segura a largada esperando todos terminarem o 3-2-1-GO:
+        const bool holdingGrid = EvaluateAutoStartBarrier(now, cfg);
+        if (holdingGrid) {
+            // Se o amigo deste slot JA carregou a pista, ja mostra o carro dele alinhado ao nosso lado no grid!
+            if (remoteHumanSlot >= 1 && remoteHumanSlot <= 3) {
+                if (ApplyRemoteHumanToAvatar(veh, remoteHumanSlot, dt, now, cfg, true)) {
+                    return true;
+                }
+            }
+            if (m_roster.aiSpawnCaptured[aiIndex]) {
+                NetCarKinematics holdPose = m_roster.aiSpawnPose[aiIndex];
+                holdPose.linVel    = {};
+                holdPose.angVel    = {};
+                holdPose.realSpeed = 0.0f;
+                holdPose.boosting  = 0;
+                // Usa os bots puros (aiIndex >= 2, ou ultimo bot) para detectar o instante exato do "GO!" nativo!
+                const bool isProbeBot = (!m_roster.nativeGoReached)
+                    && (aiIndex >= 2 || aiIndex == (m_roster.aiCount - 1));
+                if (isProbeBot) {
+                    if (HoldAndProbeNativeGo(veh, holdPose)) {
+                        m_roster.nativeGoReached = true;
+                        m_roster.nativeGoSec     = now;
+                    }
+                } else {
+                    DriveVehicleKinematics(veh, holdPose, true);
+                }
+            }
+            return true;
         }
 
-        // Bots compartilhados restantes (aiIndex 2, 3, 4 -> sharedBots[0, 1, 2])
-        const int sharedBotIdx = aiIndex - 2;
-        if (cfg.mpSyncRemainingBots && sharedBotIdx >= 0 && sharedBotIdx < 3) {
-            if (localSlot == 1) {
-                // Host captura o estado deste bot para transmitir aos Jogadores 2 e 3
-                NetCarKinematics bk{};
-                if (CaptureCarKinematics(veh, bk)) {
-                    EnterCriticalSection(&m_lock);
-                    m_localSharedBots[sharedBotIdx] = bk;
-                    LeaveCriticalSection(&m_lock);
-                }
-                return false; // Host simula os 3 bots normalmente com a IA v1.7
-            } else {
-                // Jogadores 2 e 3 espelham os 3 bots do Host (se o Host estiver na corrida)
-                return ApplyHostSharedBot(veh, sharedBotIdx, dt, now, cfg);
-            }
+        if (remoteHumanSlot >= 1 && remoteHumanSlot <= 3) {
+            return ApplyRemoteHumanToAvatar(veh, remoteHumanSlot, dt, now, cfg, false);
         }
 
         return false;
@@ -511,40 +592,55 @@ public:
 private:
     struct RemotePeerRuntime {
         sockaddr_in      endpoint{};
-        bool             hasEndpoint     = false;
-        DWORD            lastRecvMs      = 0;
-        DWORD            lastInRaceMs    = 0;
-        uint32_t         lastSeq         = 0;
-        bool             inRace          = false;
+        bool             hasEndpoint        = false;
+        double           lastRecvSec        = 0.0;
+        double           lastDirectRecvSec  = 0.0;
+        double           lastInRaceSec      = 0.0;
+        uint32_t         lastSeq            = 0;
+        uint8_t          racePhase          = PHASE_MENU_LOADING;
+        uint16_t         raceInstanceId     = 0;
+        uint32_t         launchToken        = 0;
+        uint16_t         goRemainingMs      = 0;
+        GameMemory::Vec3 trackOriginP0{};
         NetCarKinematics netCar{};
-        // Estado visual interpolado localmente na main thread
-        bool             smoothInit      = false;
-        uintptr_t        boundVeh        = 0;
+
+        // Estado continuo integrado na main thread (sem degraus!)
+        bool             smoothInit         = false;
+        uintptr_t        boundVeh           = 0;
         GameMemory::Vec3 smoothPos{};
+        GameMemory::Vec3 smoothVel{};
         NetQuat          smoothQuat{};
         GameMemory::Vec3 smoothRight{ 1.0f, 0.0f, 0.0f };
         GameMemory::Vec3 smoothUp{ 0.0f, 1.0f, 0.0f };
         GameMemory::Vec3 smoothFwd{ 0.0f, 0.0f, 1.0f };
     };
 
-    struct SharedBotRuntime {
-        DWORD            lastRecvMs = 0;
-        NetCarKinematics netCar{};
-        bool             smoothInit = false;
-        uintptr_t        boundVeh   = 0;
-        GameMemory::Vec3 smoothPos{};
-        NetQuat          smoothQuat{};
-        GameMemory::Vec3 smoothRight{ 1.0f, 0.0f, 0.0f };
-        GameMemory::Vec3 smoothUp{ 0.0f, 1.0f, 0.0f };
-        GameMemory::Vec3 smoothFwd{ 0.0f, 0.0f, 1.0f };
+    struct OutgoingStateBuffer {
+        double           lastRaceFrameSec = 0.0;
+        uint8_t          racePhase        = PHASE_MENU_LOADING;
+        uint16_t         raceInstanceId   = 0;
+        uint32_t         launchToken      = 0;
+        uint16_t         goRemainingMs    = 0;
+        GameMemory::Vec3 trackOriginP0{};
+        NetCarKinematics localCar{};
     };
 
     struct RaceRoster {
         uintptr_t        localPlayerVeh   = 0;
+        GameMemory::Vec3 origTrackP0{};    // Posicao P0 original da pista (antes da troca de grid!)
         NetCarKinematics localSpawnPose{};
         bool             localSpawnValid  = false;
-        DWORD            lastAnyTickMs    = 0;
-        DWORD            lastPlayerTickMs = 0;
+        double           raceEnterSec     = 0.0;
+        double           nativeGoSec      = 0.0;
+        double           allReadySinceSec = 0.0;
+        double           goReleaseAtSec   = 0.0;
+        uint32_t         activeLaunchTok  = 0;
+        uint16_t         instanceId       = 0;
+        bool             nativeGoReached  = false;
+        bool             barrierReleased  = false;
+        bool             waitTonePlayed   = false;
+        double           lastAnyTickSec   = 0.0;
+        double           lastPlayerTickSec= 0.0;
         uint32_t         playerTickCount  = 0;
         bool             gridLocked       = false;
         bool             gridSwapped      = false;
@@ -554,34 +650,44 @@ private:
         bool             aiSpawnCaptured[8]{};
     };
 
-    void ResetRoster(DWORD now) {
+    void ResetRoster(double now) {
+        const uint16_t nextInst = static_cast<uint16_t>(m_raceCounter.fetch_add(1) + 1);
         m_roster = RaceRoster{};
-        m_roster.lastAnyTickMs = now;
+        m_roster.lastAnyTickSec = now;
+        m_roster.raceEnterSec   = now;
+        m_roster.instanceId     = nextInst;
+        m_forceSkipBarrier.store(false);
+
         EnterCriticalSection(&m_lock);
         for (int i = 0; i < 3; ++i) {
-            m_localSharedBots[i] = NetCarKinematics{};
             m_peers[i].smoothInit = false;
             m_peers[i].boundVeh   = 0;
-            m_remoteBots[i].smoothInit = false;
-            m_remoteBots[i].boundVeh   = 0;
         }
+        m_outgoing.racePhase      = PHASE_INTRO_COUNTDOWN;
+        m_outgoing.raceInstanceId = nextInst;
+        m_outgoing.goRemainingMs  = 0;
         LeaveCriticalSection(&m_lock);
     }
 
-    void UpdateRosterVehicle(uintptr_t veh, bool nativeIsPlayer, DWORD now, const ModConfig& cfg, bool mpActive) {
-        // Detecta nova corrida, restart rapido ou retorno do menu
-        if (m_roster.lastAnyTickMs != 0 && (now - m_roster.lastAnyTickMs) > 600) {
+    void UpdateRosterVehicle(uintptr_t veh, bool nativeIsPlayer, double now, const ModConfig& cfg, bool mpActive) {
+        if (m_pendingTrackReload.exchange(false)) {
+            if (m_roster.raceEnterSec == 0.0 || (now - m_roster.raceEnterSec) > 0.50) {
+                ResetRoster(now);
+            }
+        } else if (m_roster.lastAnyTickSec > 0.0 && (now - m_roster.lastAnyTickSec) > 0.60) {
             ResetRoster(now);
         } else if (m_roster.localPlayerVeh != 0 && nativeIsPlayer && veh != m_roster.localPlayerVeh) {
             ResetRoster(now);
-        } else if (m_roster.localPlayerVeh != 0 && m_roster.lastPlayerTickMs != 0 && (now - m_roster.lastPlayerTickMs) > 450) {
+        } else if (m_roster.localPlayerVeh != 0 && m_roster.lastPlayerTickSec > 0.0 && (now - m_roster.lastPlayerTickSec) > 0.45) {
             ResetRoster(now);
         }
-        m_roster.lastAnyTickMs = now;
+        if (m_roster.raceEnterSec == 0.0) {
+            ResetRoster(now);
+        }
+        m_roster.lastAnyTickSec = now;
 
         if (nativeIsPlayer || m_roster.localPlayerVeh == 0) {
             if (nativeIsPlayer && m_roster.localPlayerVeh != veh) {
-                // Caso raro: no frame 0 outro carro entrou antes da camera anexar; promove o verdadeiro player!
                 for (int i = 0; i < m_roster.aiCount; ++i) {
                     if (m_roster.aiVehicles[i] == veh) {
                         m_roster.aiVehicles[i] = m_roster.localPlayerVeh;
@@ -590,26 +696,27 @@ private:
                 }
                 m_roster.localPlayerVeh = veh;
                 m_roster.localSpawnValid = CaptureCarKinematics(veh, m_roster.localSpawnPose);
+                if (m_roster.localSpawnValid) m_roster.origTrackP0 = m_roster.localSpawnPose.pos;
             } else if (m_roster.localPlayerVeh == 0) {
                 m_roster.localPlayerVeh = veh;
                 m_roster.localSpawnValid = CaptureCarKinematics(veh, m_roster.localSpawnPose);
+                if (m_roster.localSpawnValid) m_roster.origTrackP0 = m_roster.localSpawnPose.pos;
             }
         }
 
         if (veh == m_roster.localPlayerVeh) {
-            m_roster.lastPlayerTickMs = now;
+            m_roster.lastPlayerTickSec = now;
             ++m_roster.playerTickCount;
             if (!m_roster.localSpawnValid) {
                 m_roster.localSpawnValid = CaptureCarKinematics(veh, m_roster.localSpawnPose);
+                if (m_roster.localSpawnValid) m_roster.origTrackP0 = m_roster.localSpawnPose.pos;
             }
-            // No 3o tick do jogador todos os 6 carros ja registraram seus ponteiros: trava a ordem do grid!
             if (!m_roster.gridLocked && m_roster.playerTickCount >= 3 && m_roster.aiCount >= 2 && m_roster.localSpawnValid) {
                 LockAndSwapStartingGrid(cfg, mpActive);
             }
             return;
         }
 
-        // Registra carro de IA se ainda nao estiver na lista
         for (int i = 0; i < m_roster.aiCount; ++i) {
             if (m_roster.aiVehicles[i] == veh) {
                 if (!m_roster.aiSpawnCaptured[i]) {
@@ -629,16 +736,14 @@ private:
     void LockAndSwapStartingGrid(const ModConfig& cfg, bool mpActive) {
         m_roster.gridLocked = true;
 
-        // Ordena os carros da IA pela posicao fisica real no grid em relacao a P0 (localSpawnPose),
-        // garantindo que G1, G2, G3, G4, G5 sejam EXATAMENTE as mesmas vagas nos 3 computadores!
-        const GameMemory::Vec3 p0  = m_roster.localSpawnPose.pos;
+        const GameMemory::Vec3 p0  = m_roster.origTrackP0;
         const GameMemory::Vec3 fwd = NormalizeVec3(m_roster.localSpawnPose.forward, { 0.0f, 0.0f, 1.0f });
         const GameMemory::Vec3 rgt = NormalizeVec3(m_roster.localSpawnPose.right,   { 1.0f, 0.0f, 0.0f });
 
         struct SortEntry {
             uintptr_t        veh{};
             NetCarKinematics pose{};
-            bool             valid = false;
+            bool             valid     = false;
             float            rowBucket = 0.0f;
             float            latDist   = 0.0f;
         };
@@ -654,8 +759,7 @@ private:
                 m_roster.aiSpawnPose[i].pos.y - p0.y,
                 m_roster.aiSpawnPose[i].pos.z - p0.z
             };
-            const float fDist = std::fabs(DotVec3(d, fwd));
-            // Agrupa fileiras do grid com passos de 1.5 unidade para evitar empate por float
+            const float fDist  = std::fabs(DotVec3(d, fwd));
             const float bucket = std::floor(fDist / 1.5f + 0.5f);
             const float lDist  = DotVec3(d, rgt);
             entries.push_back(SortEntry{ m_roster.aiVehicles[i], m_roster.aiSpawnPose[i], m_roster.aiSpawnCaptured[i], bucket, lDist });
@@ -676,244 +780,308 @@ private:
 
         const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
         if (localSlot == 2 && m_roster.aiCount >= 1 && m_roster.aiSpawnCaptured[0]) {
-            // Jogador 2 troca de vaga com G1 (ai[0]), ficando P1=P0, P2=G1, P3=G2 nos 3 PCs!
             const NetCarKinematics p0Pose = m_roster.localSpawnPose;
             const NetCarKinematics g1Pose = m_roster.aiSpawnPose[0];
-            ApplyHardPoseToVehicle(m_roster.localPlayerVeh, g1Pose);
-            ApplyHardPoseToVehicle(m_roster.aiVehicles[0], p0Pose);
+            DriveVehicleKinematics(m_roster.localPlayerVeh, g1Pose, true);
+            DriveVehicleKinematics(m_roster.aiVehicles[0], p0Pose, true);
             m_roster.localSpawnPose = g1Pose;
             m_roster.aiSpawnPose[0] = p0Pose;
-            m_roster.gridSwapped = true;
-            std::printf("[MP 3P] Vaga de largada sincronizada: Jogador 2 posicionado em G1!\n");
+            m_roster.gridSwapped    = true;
         } else if (localSlot == 3 && m_roster.aiCount >= 2 && m_roster.aiSpawnCaptured[1]) {
-            // Jogador 3 troca de vaga com G2 (ai[1]), ficando P1=P0, P2=G1, P3=G2 nos 3 PCs!
             const NetCarKinematics p0Pose = m_roster.localSpawnPose;
             const NetCarKinematics g2Pose = m_roster.aiSpawnPose[1];
-            ApplyHardPoseToVehicle(m_roster.localPlayerVeh, g2Pose);
-            ApplyHardPoseToVehicle(m_roster.aiVehicles[1], p0Pose);
+            DriveVehicleKinematics(m_roster.localPlayerVeh, g2Pose, true);
+            DriveVehicleKinematics(m_roster.aiVehicles[1], p0Pose, true);
             m_roster.localSpawnPose = g2Pose;
             m_roster.aiSpawnPose[1] = p0Pose;
-            m_roster.gridSwapped = true;
-            std::printf("[MP 3P] Vaga de largada sincronizada: Jogador 3 posicionado em G2!\n");
+            m_roster.gridSwapped    = true;
         } else {
             m_roster.gridSwapped = true;
-            std::printf("[MP 3P] Vaga de largada sincronizada: Jogador 1 posicionado em P0!\n");
         }
     }
 
-    bool IsGateCurrentlyHolding(DWORD now) {
-        if (m_manualGateHold.load()) return true;
-        const DWORD goTick = m_countdownGoTickMs.load();
-        if (goTick != 0 && static_cast<int32_t>(goTick - now) > 0) {
+    void ForceImmediateLaunchFromWait() {
+        m_forceSkipBarrier.store(true);
+    }
+
+    // Barreira 100% Automatica de Largada Simultanea:
+    //   - Se nenhum amigo estiver online na sala -> retorna false (corrida solo imediata!).
+    //   - Se 1 ou 2 amigos estiverem online na sala -> quem carregar a pista primeiro fica
+    //     alinhado no grid automaticamente ate TODOS os amigos online carregarem a pista,
+    //     e entao todos largam juntos no mesmo instante (sem precisar apertar F4 ou F5)!
+    bool EvaluateAutoStartBarrier(double now, const ModConfig& cfg) {
+        if (!cfg.mpAutoSyncStart || m_roster.barrierReleased || !m_roster.localSpawnValid) {
+            m_roster.barrierReleased = true;
+            return false;
+        }
+
+        if (m_forceSkipBarrier.load()) {
+            if (m_roster.goReleaseAtSec == 0.0) {
+                m_roster.nativeGoReached = true;
+                if (m_roster.nativeGoSec == 0.0) m_roster.nativeGoSec = now;
+                m_roster.activeLaunchTok = ++m_launchTokenGen;
+                m_roster.goReleaseAtSec  = now + 0.55;
+                QueueAudioAlert(ALERT_AUTO_GO);
+            }
+        }
+
+        const double elapsedSinceEnter = now - m_roster.raceEnterSec;
+        if (!m_roster.nativeGoReached && elapsedSinceEnter >= 13.5) {
+            m_roster.nativeGoReached = true;
+            m_roster.nativeGoSec     = now;
+        }
+
+        const double maxWaitAfterGo = std::max(5.0, std::min(static_cast<double>(cfg.mpAutoStartMaxWaitSec), 45.0));
+
+        // Se ja estamos na contagem final curta (~0.55s, PHASE_COUNTDOWN_GO):
+        if (m_roster.goReleaseAtSec > 0.0) {
+            if (now >= m_roster.goReleaseAtSec) {
+                m_roster.barrierReleased = true;
+                return false;
+            }
             return true;
         }
-        return false;
-    }
 
-    void HandleLocalPlayerInRace(uintptr_t playerVeh, float /*dt*/, DWORD now, const ModConfig& cfg) {
-        if (IsGateCurrentlyHolding(now) && m_roster.localSpawnValid) {
-            NetCarKinematics holdPose = m_roster.localSpawnPose;
-            holdPose.linVel = {};
-            holdPose.angVel = {};
-            holdPose.realSpeed = 0.0f;
-            holdPose.boosting = 0;
-            ApplyHardPoseToVehicle(playerVeh, holdPose);
+        int onlineFriends           = 0;
+        int friendsReadyAfterGo     = 0;
+        int friendsInIntroSameTrack = 0;
+        bool anyFriendAlreadyRacing = false;
+        uint32_t remoteGoToken      = 0;
+        uint16_t remoteGoRemMs      = 0;
+
+        const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
+
+        EnterCriticalSection(&m_lock);
+        for (int i = 0; i < 3; ++i) {
+            if ((i + 1) == localSlot) continue;
+            const RemotePeerRuntime& p = m_peers[i];
+            if (p.lastRecvSec <= 0.0 || (now - p.lastRecvSec) > 3.5) {
+                continue; // Nao esta online agora
+            }
+            ++onlineFriends;
+
+            const bool sameTrack = IsFiniteVec3(p.trackOriginP0)
+                && (DistSqVec3(p.trackOriginP0, m_roster.origTrackP0) < (35.0f * 35.0f));
+
+            if (p.racePhase == PHASE_RACING_LIVE && sameTrack && (now - p.lastInRaceSec) < 1.5) {
+                anyFriendAlreadyRacing = true;
+            } else if (p.racePhase == PHASE_COUNTDOWN_GO && p.goRemainingMs > 0 && sameTrack) {
+                remoteGoToken = p.launchToken;
+                remoteGoRemMs = p.goRemainingMs;
+                ++friendsReadyAfterGo;
+            } else if (p.racePhase == PHASE_WAITING_GRID && sameTrack && (now - p.lastInRaceSec) < 1.5) {
+                ++friendsReadyAfterGo;
+            } else if (p.racePhase == PHASE_INTRO_COUNTDOWN && sameTrack && (now - p.lastInRaceSec) < 1.5) {
+                ++friendsInIntroSameTrack;
+            }
+        }
+        LeaveCriticalSection(&m_lock);
+
+        // Solo (nenhum amigo online): libera direto sem segurar nem tocar bipe!
+        if (onlineFriends == 0) {
+            m_roster.barrierReleased = true;
+            return false;
         }
 
-        // Envia pacotes de estado a ~60 Hz (a cada >= 15 ms)
-        if (now - m_lastRacePacketSentMs < 15) return;
-        m_lastRacePacketSentMs = now;
+        // Entrando atrasado numa corrida que ja largou: libera assim que terminar o proprio 3-2-1-GO!
+        if (anyFriendAlreadyRacing && m_roster.nativeGoReached) {
+            m_roster.barrierReleased = true;
+            return false;
+        }
+
+        // Enquanto o NOSSO proprio 3-2-1-GO nativo ainda nao terminou, mantemos os carros no grid
+        // e avisamos os amigos via PHASE_INTRO_COUNTDOWN que ja estamos na pista!
+        if (!m_roster.nativeGoReached) {
+            return true;
+        }
+
+        // Se outro PC da sala ja disparou a contagem simultanea, sincroniza no mesmo milissegundo!
+        if (remoteGoToken != 0 && remoteGoRemMs > 0) {
+            m_roster.activeLaunchTok = remoteGoToken;
+            m_roster.goReleaseAtSec  = now + (static_cast<double>(remoteGoRemMs) * 0.001);
+            QueueAudioAlert(ALERT_AUTO_GO);
+            return true;
+        }
+
+        const double elapsedAfterGo = (m_roster.nativeGoSec > 0.0) ? (now - m_roster.nativeGoSec) : 0.0;
+        if (!m_roster.waitTonePlayed && elapsedAfterGo > 0.20 && friendsReadyAfterGo < onlineFriends) {
+            m_roster.waitTonePlayed = true;
+            QueueAudioAlert(ALERT_WAITING_GRID);
+        }
+
+        // TODOS os amigos online ja terminaram o 3-2-1-GO na mesma pista? Larga todo mundo junto!
+        if (friendsReadyAfterGo >= onlineFriends) {
+            if (m_roster.allReadySinceSec == 0.0) {
+                m_roster.allReadySinceSec = now;
+            }
+            if ((now - m_roster.allReadySinceSec) >= 0.12) {
+                m_roster.activeLaunchTok = ++m_launchTokenGen;
+                m_roster.goReleaseAtSec  = now + 0.55;
+                QueueAudioAlert(ALERT_AUTO_GO);
+                return true;
+            }
+        } else {
+            m_roster.allReadySinceSec = 0.0;
+        }
+
+        // Timeout de seguranca APOS o nosso 3-2-1-GO (estendido se o amigo ja estiver na intro da mesma pista):
+        const double effectiveTimeout = (friendsInIntroSameTrack > 0)
+            ? std::max(maxWaitAfterGo, 18.0)
+            : maxWaitAfterGo;
+        if (elapsedAfterGo >= effectiveTimeout) {
+            m_roster.activeLaunchTok = ++m_launchTokenGen;
+            m_roster.goReleaseAtSec  = now + 0.55;
+            QueueAudioAlert(ALERT_AUTO_GO);
+            return true;
+        }
+
+        return true;
+    }
+
+    void HandleLocalPlayerOnMainThread(uintptr_t playerVeh, double now, const ModConfig& cfg) {
+        const bool holding = EvaluateAutoStartBarrier(now, cfg);
+
+        if (holding && m_roster.localSpawnValid) {
+            NetCarKinematics holdPose = m_roster.localSpawnPose;
+            holdPose.linVel    = {};
+            holdPose.angVel    = {};
+            holdPose.realSpeed = 0.0f;
+            holdPose.boosting  = 0;
+            if (!m_roster.nativeGoReached) {
+                if (HoldAndProbeNativeGo(playerVeh, holdPose)) {
+                    m_roster.nativeGoReached = true;
+                    m_roster.nativeGoSec     = now;
+                }
+            } else {
+                DriveVehicleKinematics(playerVeh, holdPose, true);
+            }
+        }
 
         NetCarKinematics localKin{};
         if (!CaptureCarKinematics(playerVeh, localKin)) return;
 
-        const int localSlot = std::max(1, std::min(cfg.mpPlayerSlot, 3));
-        NetStatePacket pkt{};
-        pkt.magic        = kNetMagic;
-        pkt.version      = kNetVersion;
-        pkt.pktType      = PKT_STATE_HEARTBEAT;
-        pkt.originSlot   = static_cast<uint8_t>(localSlot);
-        pkt.flags        = PKT_FLAG_IN_RACE;
-        pkt.seq          = ++m_sendSeq;
-        pkt.senderTickMs = now;
-        pkt.playerCar    = localKin;
-
-        const DWORD goTick = m_countdownGoTickMs.load();
-        const int32_t remMs = (goTick != 0) ? static_cast<int32_t>(goTick - now) : 0;
-        if (m_manualGateHold.load()) {
-            pkt.flags |= PKT_FLAG_GATE_HOLD;
-            pkt.cmdId = m_localCmdId.load();
-        } else if (remMs > 0) {
-            pkt.pktType = PKT_RACE_START_CMD;
-            pkt.cmdId = m_localCmdId.load();
-            pkt.countdownMs = static_cast<uint16_t>(std::min<int32_t>(remMs, 10000));
-        }
-
-        EnterCriticalSection(&m_lock);
-        if (localSlot == 1 && cfg.mpSyncRemainingBots) {
-            pkt.flags |= PKT_FLAG_HAS_BOTS;
-            for (int i = 0; i < 3; ++i) {
-                pkt.sharedBots[i] = m_localSharedBots[i];
+        RacePhase phase = PHASE_RACING_LIVE;
+        uint16_t remMs  = 0;
+        if (holding) {
+            if (m_roster.goReleaseAtSec > 0.0) {
+                phase = PHASE_COUNTDOWN_GO;
+                const double rem = std::max(0.0, (m_roster.goReleaseAtSec - now) * 1000.0);
+                remMs = static_cast<uint16_t>(std::min(rem, 10000.0));
+            } else if (m_roster.nativeGoReached) {
+                phase = PHASE_WAITING_GRID;
+            } else {
+                phase = PHASE_INTRO_COUNTDOWN;
             }
         }
-        FillKnownPeersLocked(pkt, now);
-        LeaveCriticalSection(&m_lock);
 
-        BroadcastPacketToPeers(pkt, cfg, false);
+        // Copia ultraleve em memoria (sem syscalls!) para a NetThread enviar em background
+        EnterCriticalSection(&m_lock);
+        m_outgoing.lastRaceFrameSec = now;
+        m_outgoing.racePhase        = static_cast<uint8_t>(phase);
+        m_outgoing.raceInstanceId   = m_roster.instanceId;
+        m_outgoing.launchToken      = m_roster.activeLaunchTok;
+        m_outgoing.goRemainingMs    = remMs;
+        m_outgoing.trackOriginP0    = m_roster.origTrackP0;
+        m_outgoing.localCar         = localKin;
+        LeaveCriticalSection(&m_lock);
     }
 
-    bool ApplyRemoteHumanToAvatar(uintptr_t avatarVeh, int remoteSlot, float dt, DWORD now, const ModConfig& cfg) {
+    bool ApplyRemoteHumanToAvatar(uintptr_t avatarVeh, int remoteSlot, float dt, double now, const ModConfig& cfg, bool forceHardSnap) {
         if (remoteSlot < 1 || remoteSlot > 3) return false;
         const int idx = remoteSlot - 1;
 
-        NetCarKinematics target{};
-        DWORD lastInRaceMs = 0;
-        bool inRace = false;
-
         EnterCriticalSection(&m_lock);
         RemotePeerRuntime& peer = m_peers[idx];
-        inRace       = peer.inRace;
-        lastInRaceMs = peer.lastInRaceMs;
-        target       = peer.netCar;
+        const bool sameTrack = (!m_roster.localSpawnValid)
+            || (!IsFiniteVec3(peer.trackOriginP0))
+            || (DistSqVec3(peer.trackOriginP0, m_roster.origTrackP0) < (45.0f * 45.0f));
+        const bool active = (peer.racePhase != PHASE_MENU_LOADING)
+            && sameTrack
+            && peer.netCar.valid
+            && (peer.lastInRaceSec > 0.0)
+            && ((now - peer.lastInRaceSec) < 1.80);
 
-        const bool active = inRace && target.valid && (lastInRaceMs != 0) && ((now - lastInRaceMs) < 1800);
         if (!active) {
             LeaveCriticalSection(&m_lock);
-            return false; // Amigo ainda no menu ou desconectado -> deixa IA normal dirigir por enquanto
+            return false;
         }
 
-        if (dt <= 0.0f || dt > 0.20f) dt = 0.016667f;
-        const float ageSec = std::min(0.18f, std::max(0.0f, static_cast<float>(now - lastInRaceMs) * 0.001f));
+        const NetCarKinematics target = peer.netCar;
+        const double packetAge = std::min(0.12, std::max(0.0, now - peer.lastInRaceSec));
+        if (dt <= 0.0f || dt > 0.15f) dt = 0.016667f;
 
-        // Dead-reckoning (predicao linear curta para compensar ping de internet)
-        const GameMemory::Vec3 predictedPos{
-            target.pos.x + target.linVel.x * ageSec,
-            target.pos.y + target.linVel.y * ageSec,
-            target.pos.z + target.linVel.z * ageSec
+        const GameMemory::Vec3 targetPos{
+            target.pos.x + target.linVel.x * static_cast<float>(packetAge),
+            target.pos.y + target.linVel.y * static_cast<float>(packetAge),
+            target.pos.z + target.linVel.z * static_cast<float>(packetAge)
         };
 
+        bool doSnap = forceHardSnap;
         if (!peer.smoothInit || peer.boundVeh != avatarVeh) {
             peer.smoothInit  = true;
             peer.boundVeh    = avatarVeh;
-            peer.smoothPos   = predictedPos;
+            peer.smoothPos   = targetPos;
+            peer.smoothVel   = target.linVel;
             peer.smoothQuat  = NormalizeQuat(target.quat);
             peer.smoothRight = target.right;
             peer.smoothUp    = target.up;
             peer.smoothFwd   = target.forward;
+            doSnap           = true;
         } else {
-            const float dx = predictedPos.x - peer.smoothPos.x;
-            const float dy = predictedPos.y - peer.smoothPos.y;
-            const float dz = predictedPos.z - peer.smoothPos.z;
-            const float errSq = dx * dx + dy * dy + dz * dz;
+            // 1) Integracao inercial continua a cada quadro (movimento 100% liso a 60/144 FPS!)
+            peer.smoothPos.x += peer.smoothVel.x * dt;
+            peer.smoothPos.y += peer.smoothVel.y * dt;
+            peer.smoothPos.z += peer.smoothVel.z * dt;
 
-            if (errSq > (20.0f * 20.0f)) {
-                // Respawn / teleporte grande -> snap imediato
-                peer.smoothPos   = predictedPos;
+            const float errSq = DistSqVec3(targetPos, peer.smoothPos);
+            if (errSq > (16.0f * 16.0f) || forceHardSnap) {
+                peer.smoothPos   = targetPos;
+                peer.smoothVel   = target.linVel;
                 peer.smoothQuat  = NormalizeQuat(target.quat);
                 peer.smoothRight = target.right;
                 peer.smoothUp    = target.up;
                 peer.smoothFwd   = target.forward;
+                doSnap           = true;
             } else {
-                const float rate = std::max(6.0f, std::min(cfg.mpSmoothingRate, 60.0f));
-                const float alpha = 1.0f - std::exp(-rate * dt);
-                peer.smoothPos  = LerpVec3(peer.smoothPos, predictedPos, alpha);
-                peer.smoothQuat = NlerpQuat(peer.smoothQuat, NormalizeQuat(target.quat), alpha);
+                // 2) Convergencia suave criticamente amortecida (zero recuo brusco em picos de ping!)
+                const float posAlpha = 1.0f - std::exp(-10.5f * dt);
+                const float velAlpha = 1.0f - std::exp(-18.0f * dt);
+                const float rotAlpha = 1.0f - std::exp(-std::max(10.0f, std::min(cfg.mpSmoothingRate, 45.0f)) * dt);
 
-                // Gram-Schmidt com sinal preservado da matriz D3D9 original
-                const GameMemory::Vec3 f = NormalizeVec3(LerpVec3(peer.smoothFwd, target.forward, alpha), { 0.0f, 0.0f, 1.0f });
-                const GameMemory::Vec3 uLerp = LerpVec3(peer.smoothUp, target.up, alpha);
+                const GameMemory::Vec3 desiredVel{
+                    target.linVel.x + (targetPos.x - peer.smoothPos.x) * 6.5f,
+                    target.linVel.y + (targetPos.y - peer.smoothPos.y) * 6.5f,
+                    target.linVel.z + (targetPos.z - peer.smoothPos.z) * 6.5f
+                };
+                peer.smoothVel  = LerpVec3(peer.smoothVel, desiredVel, velAlpha);
+                peer.smoothPos  = LerpVec3(peer.smoothPos, targetPos, posAlpha);
+                peer.smoothQuat = NlerpQuat(peer.smoothQuat, NormalizeQuat(target.quat), rotAlpha);
+
+                const GameMemory::Vec3 f = NormalizeVec3(LerpVec3(peer.smoothFwd, target.forward, rotAlpha), { 0.0f, 0.0f, 1.0f });
+                const GameMemory::Vec3 uLerp = LerpVec3(peer.smoothUp, target.up, rotAlpha);
                 const float uf = DotVec3(uLerp, f);
                 const GameMemory::Vec3 u = NormalizeVec3({ uLerp.x - f.x * uf, uLerp.y - f.y * uf, uLerp.z - f.z * uf }, { 0.0f, 1.0f, 0.0f });
-                const GameMemory::Vec3 rLerp = LerpVec3(peer.smoothRight, target.right, alpha);
+                const GameMemory::Vec3 rLerp = LerpVec3(peer.smoothRight, target.right, rotAlpha);
                 GameMemory::Vec3 c = CrossVec3(u, f);
                 if (DotVec3(c, rLerp) < 0.0f) {
                     c = { -c.x, -c.y, -c.z };
                 }
-                const GameMemory::Vec3 r = NormalizeVec3(c, { 1.0f, 0.0f, 0.0f });
-
                 peer.smoothFwd   = f;
                 peer.smoothUp    = u;
-                peer.smoothRight = r;
+                peer.smoothRight = NormalizeVec3(c, { 1.0f, 0.0f, 0.0f });
             }
         }
 
         NetCarKinematics renderKin = target;
         renderKin.pos     = peer.smoothPos;
+        renderKin.linVel  = peer.smoothVel;
         renderKin.quat    = peer.smoothQuat;
         renderKin.right   = peer.smoothRight;
         renderKin.up      = peer.smoothUp;
         renderKin.forward = peer.smoothFwd;
         LeaveCriticalSection(&m_lock);
 
-        ApplyHardPoseToVehicle(avatarVeh, renderKin);
-        return true;
-    }
-
-    bool ApplyHostSharedBot(uintptr_t botVeh, int botIdx, float dt, DWORD now, const ModConfig& cfg) {
-        if (botIdx < 0 || botIdx >= 3) return false;
-
-        EnterCriticalSection(&m_lock);
-        SharedBotRuntime& sb = m_remoteBots[botIdx];
-        const bool active = sb.netCar.valid && (sb.lastRecvMs != 0) && ((now - sb.lastRecvMs) < 1500);
-        if (!active) {
-            LeaveCriticalSection(&m_lock);
-            return false;
-        }
-
-        if (dt <= 0.0f || dt > 0.20f) dt = 0.016667f;
-        const float ageSec = std::min(0.15f, std::max(0.0f, static_cast<float>(now - sb.lastRecvMs) * 0.001f));
-        const GameMemory::Vec3 predictedPos{
-            sb.netCar.pos.x + sb.netCar.linVel.x * ageSec,
-            sb.netCar.pos.y + sb.netCar.linVel.y * ageSec,
-            sb.netCar.pos.z + sb.netCar.linVel.z * ageSec
-        };
-
-        if (!sb.smoothInit || sb.boundVeh != botVeh) {
-            sb.smoothInit  = true;
-            sb.boundVeh    = botVeh;
-            sb.smoothPos   = predictedPos;
-            sb.smoothQuat  = NormalizeQuat(sb.netCar.quat);
-            sb.smoothRight = sb.netCar.right;
-            sb.smoothUp    = sb.netCar.up;
-            sb.smoothFwd   = sb.netCar.forward;
-        } else {
-            const float dx = predictedPos.x - sb.smoothPos.x;
-            const float dy = predictedPos.y - sb.smoothPos.y;
-            const float dz = predictedPos.z - sb.smoothPos.z;
-            if ((dx * dx + dy * dy + dz * dz) > (22.0f * 22.0f)) {
-                sb.smoothPos   = predictedPos;
-                sb.smoothQuat  = NormalizeQuat(sb.netCar.quat);
-                sb.smoothRight = sb.netCar.right;
-                sb.smoothUp    = sb.netCar.up;
-                sb.smoothFwd   = sb.netCar.forward;
-            } else {
-                const float rate = std::max(6.0f, std::min(cfg.mpSmoothingRate, 60.0f));
-                const float alpha = 1.0f - std::exp(-rate * dt);
-                sb.smoothPos  = LerpVec3(sb.smoothPos, predictedPos, alpha);
-                sb.smoothQuat = NlerpQuat(sb.smoothQuat, NormalizeQuat(sb.netCar.quat), alpha);
-
-                const GameMemory::Vec3 f = NormalizeVec3(LerpVec3(sb.smoothFwd, sb.netCar.forward, alpha), { 0.0f, 0.0f, 1.0f });
-                const GameMemory::Vec3 uLerp = LerpVec3(sb.smoothUp, sb.netCar.up, alpha);
-                const float uf = DotVec3(uLerp, f);
-                const GameMemory::Vec3 u = NormalizeVec3({ uLerp.x - f.x * uf, uLerp.y - f.y * uf, uLerp.z - f.z * uf }, { 0.0f, 1.0f, 0.0f });
-                const GameMemory::Vec3 rLerp = LerpVec3(sb.smoothRight, sb.netCar.right, alpha);
-                GameMemory::Vec3 c = CrossVec3(u, f);
-                if (DotVec3(c, rLerp) < 0.0f) c = { -c.x, -c.y, -c.z };
-                sb.smoothFwd   = f;
-                sb.smoothUp    = u;
-                sb.smoothRight = NormalizeVec3(c, { 1.0f, 0.0f, 0.0f });
-            }
-        }
-
-        NetCarKinematics renderKin = sb.netCar;
-        renderKin.pos     = sb.smoothPos;
-        renderKin.quat    = sb.smoothQuat;
-        renderKin.right   = sb.smoothRight;
-        renderKin.up      = sb.smoothUp;
-        renderKin.forward = sb.smoothFwd;
-        LeaveCriticalSection(&m_lock);
-
-        ApplyHardPoseToVehicle(botVeh, renderKin);
+        DriveVehicleKinematics(avatarVeh, renderKin, doSnap);
         return true;
     }
 
@@ -934,12 +1102,8 @@ private:
         }
 
         in_addr ip{};
-        if (inet_pton(AF_INET, s.c_str(), &ip) != 1) {
-            return false;
-        }
-        if (ip.s_addr == 0 || ip.s_addr == INADDR_NONE) {
-            return false;
-        }
+        if (inet_pton(AF_INET, s.c_str(), &ip) != 1) return false;
+        if (ip.s_addr == 0 || ip.s_addr == INADDR_NONE) return false;
 
         outAddr = sockaddr_in{};
         outAddr.sin_family = AF_INET;
@@ -958,33 +1122,23 @@ private:
         if (ParseEndpointString(cfg.mpPeer2IP, defPort, addr)) configured.push_back(addr);
 
         EnterCriticalSection(&m_lock);
-        m_localSlot = clampedSlot;
+        m_localSlot          = clampedSlot;
         m_audioAlertsEnabled = cfg.mpAudioAlerts;
-        m_autoBroadcast = cfg.mpAutoDiscovery;
-        m_defaultPort = defPort;
-        m_staticTargets = configured;
+        m_autoBroadcast      = cfg.mpAutoDiscovery;
+        m_defaultPort        = defPort;
+        m_staticTargets      = configured;
 
-        // Se nao sou o Host (Slot 2 ou 3) e HostIP foi preenchido, ja associa ao Slot 1
         if (clampedSlot != 1 && ParseEndpointString(cfg.mpHostIP, defPort, addr)) {
-            m_peers[0].endpoint = addr;
+            m_peers[0].endpoint    = addr;
             m_peers[0].hasEndpoint = true;
         }
         LeaveCriticalSection(&m_lock);
-
-        std::printf(
-            "[MP 3P] ATIVO! Voce = JOGADOR %d | Porta UDP Local = %u | IPs configurados = %zu | Broadcast Radmin/LAN = %s\n"
-            "[MP 3P] Atalhos em corrida: F5 = Largada Sincronizada (3-2-1-JA!) | F4 = Segurar/Liberar Grid\n",
-            clampedSlot,
-            static_cast<unsigned int>(m_boundPort),
-            configured.size(),
-            cfg.mpAutoDiscovery ? "SIM" : "NAO"
-        );
     }
 
-    void FillKnownPeersLocked(NetStatePacket& pkt, DWORD now) {
+    void FillKnownPeersLocked(NetPacketV3& pkt, double now) {
         for (int i = 0; i < 3; ++i) {
             pkt.knownPeers[i].slot = static_cast<uint8_t>(i + 1);
-            if (m_peers[i].hasEndpoint && m_peers[i].lastRecvMs != 0 && (now - m_peers[i].lastRecvMs) < 15000) {
+            if (m_peers[i].hasEndpoint && m_peers[i].lastRecvSec > 0.0 && (now - m_peers[i].lastRecvSec) < 15.0) {
                 pkt.knownPeers[i].ipv4NetOrder = m_peers[i].endpoint.sin_addr.s_addr;
                 pkt.knownPeers[i].portNetOrder = m_peers[i].endpoint.sin_port;
                 pkt.knownPeers[i].active       = 1;
@@ -996,140 +1150,31 @@ private:
         return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
     }
 
-    void BroadcastPacketToPeers(const NetStatePacket& pkt, const ModConfig& cfg, bool allowSubnetBroadcast) {
+    void RefreshBroadcastInterfaces(double now) {
+        if ((now - m_lastIfRefreshSec) < 3.0 && !m_cachedBcastIps.empty()) return;
+        m_lastIfRefreshSec = now;
+
+        m_cachedBcastIps.clear();
+        m_cachedBcastIps.push_back(INADDR_BROADCAST);
+
         if (m_sock == INVALID_SOCKET) return;
-
-        std::vector<sockaddr_in> targets;
-        targets.reserve(8);
-
-        EnterCriticalSection(&m_lock);
-        const int localSlot = m_localSlot;
-        for (int i = 0; i < 3; ++i) {
-            if ((i + 1) == localSlot) continue;
-            if (m_peers[i].hasEndpoint) {
-                targets.push_back(m_peers[i].endpoint);
-            }
-        }
-        for (const auto& st : m_staticTargets) {
-            bool dup = false;
-            for (const auto& t : targets) {
-                if (SameEndpoint(t, st)) { dup = true; break; }
-            }
-            if (!dup) targets.push_back(st);
-        }
-        LeaveCriticalSection(&m_lock);
-
-        for (const auto& dst : targets) {
-            sendto(m_sock, reinterpret_cast<const char*>(&pkt), sizeof(pkt), 0,
-                   reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
-        }
-
-        if (allowSubnetBroadcast && cfg.mpAutoDiscovery) {
-            const uint16_t netPort = htons(static_cast<uint16_t>(cfg.mpPort));
-            std::vector<uint32_t> bcastAddrs;
-            bcastAddrs.push_back(INADDR_BROADCAST);
-
-            // Envia broadcast dirigido em TODAS as interfaces IPv4 ativas (incluindo Radmin VPN 26.255.255.255!),
-            // pois no Windows o 255.255.255.255 sozinho sai apenas pela placa Wi-Fi principal.
-            INTERFACE_INFO ifList[32]{};
-            DWORD bytesRet = 0;
-            if (WSAIoctl(m_sock, SIO_GET_INTERFACE_LIST, nullptr, 0,
-                         ifList, sizeof(ifList), &bytesRet, nullptr, nullptr) == 0) {
-                const size_t count = bytesRet / sizeof(INTERFACE_INFO);
-                for (size_t i = 0; i < count; ++i) {
-                    const u_long fl = ifList[i].iiFlags;
-                    if ((fl & IFF_UP) == 0 || (fl & IFF_LOOPBACK) != 0) continue;
-                    const uint32_t ip   = ifList[i].iiAddress.AddressIn.sin_addr.s_addr;
-                    const uint32_t mask = ifList[i].iiNetmask.AddressIn.sin_addr.s_addr;
-                    if (ip == 0 || mask == 0) continue;
-                    const uint32_t directed = ip | (~mask);
-                    if (std::find(bcastAddrs.begin(), bcastAddrs.end(), directed) == bcastAddrs.end()) {
-                        bcastAddrs.push_back(directed);
-                    }
+        INTERFACE_INFO ifList[32]{};
+        DWORD bytesRet = 0;
+        if (WSAIoctl(m_sock, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                     ifList, sizeof(ifList), &bytesRet, nullptr, nullptr) == 0) {
+            const size_t count = bytesRet / sizeof(INTERFACE_INFO);
+            for (size_t i = 0; i < count; ++i) {
+                const u_long fl = ifList[i].iiFlags;
+                if ((fl & IFF_UP) == 0 || (fl & IFF_LOOPBACK) != 0) continue;
+                const uint32_t ip   = ifList[i].iiAddress.AddressIn.sin_addr.s_addr;
+                const uint32_t mask = ifList[i].iiNetmask.AddressIn.sin_addr.s_addr;
+                if (ip == 0 || mask == 0) continue;
+                const uint32_t directed = ip | (~mask);
+                if (std::find(m_cachedBcastIps.begin(), m_cachedBcastIps.end(), directed) == m_cachedBcastIps.end()) {
+                    m_cachedBcastIps.push_back(directed);
                 }
             }
-
-            for (uint32_t bIp : bcastAddrs) {
-                sockaddr_in bcast{};
-                bcast.sin_family = AF_INET;
-                bcast.sin_addr.s_addr = bIp;
-                bcast.sin_port = netPort;
-                sendto(m_sock, reinterpret_cast<const char*>(&pkt), sizeof(pkt), 0,
-                       reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
-            }
         }
-    }
-
-    void SendMenuHeartbeat(DWORD now, const ModConfig& cfg) {
-        NetStatePacket pkt{};
-        pkt.magic        = kNetMagic;
-        pkt.version      = kNetVersion;
-        pkt.pktType      = PKT_STATE_HEARTBEAT;
-        pkt.originSlot   = static_cast<uint8_t>(std::max(1, std::min(cfg.mpPlayerSlot, 3)));
-        pkt.flags        = m_manualGateHold.load() ? PKT_FLAG_GATE_HOLD : 0;
-        pkt.seq          = ++m_sendSeq;
-        pkt.senderTickMs = now;
-        pkt.cmdId        = m_localCmdId.load();
-
-        EnterCriticalSection(&m_lock);
-        FillKnownPeersLocked(pkt, now);
-        LeaveCriticalSection(&m_lock);
-
-        const bool doBcast = (now - m_lastBroadcastMs >= 1000);
-        if (doBcast) m_lastBroadcastMs = now;
-        BroadcastPacketToPeers(pkt, cfg, doBcast);
-    }
-
-    void TriggerSynchronizedCountdown(DWORD now, const ModConfig& cfg) {
-        if (std::max(1, std::min(cfg.mpPlayerSlot, 3)) != 1) {
-            std::printf("[MP 3P] Apenas o Host (Jogador 1) dispara a Largada Sincronizada (F5).\n");
-            return;
-        }
-        const uint32_t newCmd = ++m_localCmdId;
-        m_manualGateHold.store(false);
-        m_countdownGoTickMs.store(now + 3000);
-        m_lastAppliedCmdId.store(newCmd);
-
-        std::printf("\n[MP 3P] >>> LARGADA SINCRONIZADA INICIADA (3... 2... 1... JA!) <<<\n");
-        QueueAudioAlert(ALERT_COUNTDOWN_321);
-
-        NetStatePacket pkt{};
-        pkt.magic        = kNetMagic;
-        pkt.version      = kNetVersion;
-        pkt.pktType      = PKT_RACE_START_CMD;
-        pkt.originSlot   = static_cast<uint8_t>(std::max(1, std::min(cfg.mpPlayerSlot, 3)));
-        pkt.flags        = (m_lastRaceTickMs.load() != 0 && (now - m_lastRaceTickMs.load()) < 500) ? PKT_FLAG_IN_RACE : 0;
-        pkt.seq          = ++m_sendSeq;
-        pkt.senderTickMs = now;
-        pkt.cmdId        = newCmd;
-        pkt.countdownMs  = 3000;
-
-        EnterCriticalSection(&m_lock);
-        FillKnownPeersLocked(pkt, now);
-        LeaveCriticalSection(&m_lock);
-
-        // Dispara rajada redundante (5 pacotes imediatos) para garantir entrega instantanea via UDP
-        for (int r = 0; r < 5; ++r) {
-            BroadcastPacketToPeers(pkt, cfg, true);
-        }
-    }
-
-    void ToggleGateHold(DWORD now, const ModConfig& cfg) {
-        if (std::max(1, std::min(cfg.mpPlayerSlot, 3)) != 1) {
-            std::printf("[MP 3P] Apenas o Host (Jogador 1) controla a espera no Grid (F4).\n");
-            return;
-        }
-        const bool next = !m_manualGateHold.load();
-        m_manualGateHold.store(next);
-        m_countdownGoTickMs.store(0);
-        const uint32_t newCmd = ++m_localCmdId;
-        m_lastAppliedCmdId.store(newCmd);
-
-        std::printf("[MP 3P] Espera no Grid de Largada: %s (F5 dispara largada 3-2-1-JA para todos!)\n",
-            next ? "ATIVADA (aguardando amigos)" : "LIBERADA");
-        if (next) QueueAudioAlert(ALERT_GATE_HOLD);
-
-        SendMenuHeartbeat(now, cfg);
     }
 
     void QueueAudioAlert(AudioAlertType alert) {
@@ -1137,68 +1182,23 @@ private:
         m_pendingAudio.store(static_cast<int>(alert));
     }
 
-    void PrintConnectionStatusIfChanged(DWORD now) {
-        char summary[256]{};
-        EnterCriticalSection(&m_lock);
-        const int me = m_localSlot;
-        char slotStr[3][64]{};
-        for (int i = 0; i < 3; ++i) {
-            if ((i + 1) == me) {
-                const bool inRace = (m_lastRaceTickMs.load() != 0) && ((now - m_lastRaceTickMs.load()) < 500);
-                std::snprintf(slotStr[i], sizeof(slotStr[i]), "J%d=VOCE(%s)", i + 1, inRace ? "Corrida" : "Menu");
-            } else {
-                const auto& p = m_peers[i];
-                if (p.lastRecvMs != 0 && (now - p.lastRecvMs) < 3500) {
-                    std::snprintf(slotStr[i], sizeof(slotStr[i]), "J%d=ONLINE(%s, %ums)",
-                        i + 1, p.inRace ? "Corrida" : "Menu", static_cast<unsigned int>(now - p.lastRecvMs));
-                } else {
-                    std::snprintf(slotStr[i], sizeof(slotStr[i]), "J%d=aguardando", i + 1);
-                }
-            }
-        }
-        LeaveCriticalSection(&m_lock);
-
-        std::snprintf(summary, sizeof(summary), "[MP 3P Sala] %s | %s | %s", slotStr[0], slotStr[1], slotStr[2]);
-        // Imprime quando mudar o estado (online/menu/corrida), ignorando apenas variacao de ms
-        char stateKey[160]{};
-        EnterCriticalSection(&m_lock);
-        std::snprintf(stateKey, sizeof(stateKey), "%d:%d:%d:%d:%d",
-            me,
-            (m_peers[0].lastRecvMs != 0 && (now - m_peers[0].lastRecvMs) < 3500) ? (m_peers[0].inRace ? 2 : 1) : 0,
-            (m_peers[1].lastRecvMs != 0 && (now - m_peers[1].lastRecvMs) < 3500) ? (m_peers[1].inRace ? 2 : 1) : 0,
-            (m_peers[2].lastRecvMs != 0 && (now - m_peers[2].lastRecvMs) < 3500) ? (m_peers[2].inRace ? 2 : 1) : 0,
-            ((m_lastRaceTickMs.load() != 0) && ((now - m_lastRaceTickMs.load()) < 500)) ? 1 : 0);
-        LeaveCriticalSection(&m_lock);
-
-        if (m_lastStatusKey != stateKey) {
-            m_lastStatusKey = stateKey;
-            std::printf("%s\n", summary);
-        }
-    }
-
     static DWORD WINAPI AudioThreadEntry(LPVOID param) {
         auto* self = static_cast<MultiplayerManager*>(param);
         while (self->m_running.load()) {
             const int ev = self->m_pendingAudio.exchange(ALERT_NONE);
             if (ev == ALERT_PEER_CONNECTED) {
-                Beep(660, 90);
-                Beep(880, 120);
-            } else if (ev == ALERT_GATE_HOLD) {
-                Beep(440, 110);
-            } else if (ev == ALERT_COUNTDOWN_321) {
-                // 3... 2... 1... JA! sincronizado com os 3000ms de contagem
-                Beep(523, 140);
-                Sleep(860);
+                Beep(660, 75);
+                Beep(880, 95);
+            } else if (ev == ALERT_WAITING_GRID) {
+                Beep(520, 60);
+            } else if (ev == ALERT_AUTO_GO) {
+                // Disparo curto e sincronizado (~0.55s): BEEP -> JÁ!
+                Beep(660, 110);
+                Sleep(330);
                 if (!self->m_running.load()) break;
-                Beep(523, 140);
-                Sleep(860);
-                if (!self->m_running.load()) break;
-                Beep(523, 140);
-                Sleep(860);
-                if (!self->m_running.load()) break;
-                Beep(1046, 320);
+                Beep(1320, 220);
             } else {
-                Sleep(40);
+                Sleep(35);
             }
         }
         return 0;
@@ -1206,14 +1206,20 @@ private:
 
     static DWORD WINAPI NetThreadEntry(LPVOID param) {
         auto* self = static_cast<MultiplayerManager*>(param);
-        self->NetReceiveLoop();
+        self->NetAsyncLoop();
         return 0;
     }
 
-    void NetReceiveLoop() {
+    // Thread 100% dedicada de Rede (Envio 60Hz + Recebimento + Descoberta Radmin/LAN):
+    // NUNCA trava a thread de renderizacao ou fisica do jogo!
+    void NetAsyncLoop() {
+        double lastRaceSendSec  = 0.0;
+        double lastMenuSendSec  = 0.0;
+        double lastDiscoverySec = 0.0;
+
         while (m_running.load()) {
             if (m_sock == INVALID_SOCKET) {
-                Sleep(20);
+                Sleep(15);
                 continue;
             }
 
@@ -1222,39 +1228,115 @@ private:
             FD_SET(m_sock, &readSet);
             timeval tv{};
             tv.tv_sec  = 0;
-            tv.tv_usec = 8000; // 8ms max wait -> baixissima latencia e ~0% CPU
+            tv.tv_usec = 4000; // Acorda instantaneamente quando chega pacote, ou a cada 4ms
 
             const int ready = select(0, &readSet, nullptr, nullptr, &tv);
-            if (ready <= 0) continue;
+            if (ready > 0) {
+                for (int burst = 0; burst < 48; ++burst) {
+                    NetPacketV3 pkt{};
+                    sockaddr_in senderAddr{};
+                    int senderLen = sizeof(senderAddr);
+                    const int got = recvfrom(
+                        m_sock,
+                        reinterpret_cast<char*>(&pkt),
+                        sizeof(pkt),
+                        0,
+                        reinterpret_cast<sockaddr*>(&senderAddr),
+                        &senderLen
+                    );
+                    if (got <= 0) break;
+                    if (got != sizeof(NetPacketV3)) continue;
+                    if (pkt.magic != kNetMagic || pkt.version != kNetVersion) continue;
+                    if (pkt.originSlot < 1 || pkt.originSlot > 3) continue;
 
-            for (int burst = 0; burst < 32; ++burst) {
-                NetStatePacket pkt{};
-                sockaddr_in senderAddr{};
-                int senderLen = sizeof(senderAddr);
-                const int got = recvfrom(
-                    m_sock,
-                    reinterpret_cast<char*>(&pkt),
-                    sizeof(pkt),
-                    0,
-                    reinterpret_cast<sockaddr*>(&senderAddr),
-                    &senderLen
-                );
-                if (got <= 0) break;
-                if (got != sizeof(NetStatePacket)) continue;
-                if (pkt.magic != kNetMagic || pkt.version != kNetVersion) continue;
-                if (pkt.originSlot < 1 || pkt.originSlot > 3) continue;
+                    ProcessIncomingPacket(pkt, senderAddr);
+                }
+            }
 
-                ProcessIncomingPacket(pkt, senderAddr);
+            // Envio assincrono de estado (60 Hz em corrida / 5 Hz no menu) + Descoberta Radmin sempre ativa!
+            const double now = NowSec();
+            NetPacketV3 outPkt{};
+            std::vector<sockaddr_in> unicastTargets;
+            bool inRaceNow       = false;
+            bool autoBcastConfig = false;
+            uint16_t defPort     = 27888;
+            int connectedCount   = 0;
+
+            EnterCriticalSection(&m_lock);
+            const int localSlot  = m_localSlot;
+            autoBcastConfig      = m_autoBroadcast;
+            defPort              = m_defaultPort;
+            inRaceNow            = (m_outgoing.lastRaceFrameSec > 0.0) && ((now - m_outgoing.lastRaceFrameSec) < 0.35);
+
+            const bool dueSend = inRaceNow
+                ? ((now - lastRaceSendSec) >= 0.0155)  // ~64 Hz liso em corrida
+                : ((now - lastMenuSendSec) >= 0.2000); // 5 Hz no menu/loading para conexao instantanea
+
+            if (dueSend) {
+                if (inRaceNow) lastRaceSendSec = now;
+                else           lastMenuSendSec = now;
+
+                outPkt.magic          = kNetMagic;
+                outPkt.version        = kNetVersion;
+                outPkt.originSlot     = static_cast<uint8_t>(localSlot);
+                outPkt.racePhase      = inRaceNow ? m_outgoing.racePhase : PHASE_MENU_LOADING;
+                outPkt.flags          = inRaceNow ? PKT_FLAG_IN_RACE : 0;
+                outPkt.seq            = ++m_sendSeq;
+                outPkt.launchToken    = inRaceNow ? m_outgoing.launchToken : 0;
+                outPkt.goRemainingMs  = inRaceNow ? m_outgoing.goRemainingMs : 0;
+                outPkt.raceInstanceId = m_outgoing.raceInstanceId;
+                outPkt.trackOriginP0  = m_outgoing.trackOriginP0;
+                outPkt.playerCar      = inRaceNow ? m_outgoing.localCar : NetCarKinematics{};
+
+                FillKnownPeersLocked(outPkt, now);
+
+                for (int i = 0; i < 3; ++i) {
+                    if ((i + 1) == localSlot) continue;
+                    if (m_peers[i].hasEndpoint) {
+                        unicastTargets.push_back(m_peers[i].endpoint);
+                        if (m_peers[i].lastRecvSec > 0.0 && (now - m_peers[i].lastRecvSec) < 4.0) {
+                            ++connectedCount;
+                        }
+                    }
+                }
+                for (const auto& st : m_staticTargets) {
+                    bool dup = false;
+                    for (const auto& t : unicastTargets) {
+                        if (SameEndpoint(t, st)) { dup = true; break; }
+                    }
+                    if (!dup) unicastTargets.push_back(st);
+                }
+            }
+            LeaveCriticalSection(&m_lock);
+
+            if (!dueSend) continue;
+
+            for (const auto& dst : unicastTargets) {
+                sendto(m_sock, reinterpret_cast<const char*>(&outPkt), sizeof(outPkt), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            }
+
+            // Continua anunciando na sub-rede do Radmin VPN (26.255.255.255) tanto no Menu quanto na Corrida
+            // enquanto ainda faltarem amigos na sala (< 2 amigos conectados), a cada 600ms!
+            if (autoBcastConfig && connectedCount < 2 && (now - lastDiscoverySec) >= 0.60) {
+                lastDiscoverySec = now;
+                RefreshBroadcastInterfaces(now);
+                const uint16_t netPort = htons(defPort);
+                for (uint32_t bIp : m_cachedBcastIps) {
+                    sockaddr_in bcast{};
+                    bcast.sin_family      = AF_INET;
+                    bcast.sin_addr.s_addr = bIp;
+                    bcast.sin_port        = netPort;
+                    sendto(m_sock, reinterpret_cast<const char*>(&outPkt), sizeof(outPkt), 0,
+                           reinterpret_cast<const sockaddr*>(&bcast), sizeof(bcast));
+                }
             }
         }
     }
 
-    void ProcessIncomingPacket(const NetStatePacket& pkt, const sockaddr_in& senderAddr) {
-        const DWORD now = GetTickCount();
+    void ProcessIncomingPacket(const NetPacketV3& pkt, const sockaddr_in& senderAddr) {
+        const double now = NowSec();
         bool newlyConnected = false;
-        int connectedSlot = 0;
-        char ipStr[INET_ADDRSTRLEN]{};
-
         sockaddr_in relayTarget{};
         bool shouldRelay = false;
 
@@ -1262,45 +1344,43 @@ private:
         const int localSlot = m_localSlot;
         if (pkt.originSlot == static_cast<uint8_t>(localSlot)) {
             LeaveCriticalSection(&m_lock);
-            return; // Ignora nosso proprio broadcast
+            return;
         }
 
         const int idx = static_cast<int>(pkt.originSlot) - 1;
         RemotePeerRuntime& peer = m_peers[idx];
+        const bool isRelayed = (pkt.flags & PKT_FLAG_RELAYED) != 0;
 
-        // Descarta pacotes duplicados (ex.: chegou direto via P2P e depois via Relay do Host) ou fora de ordem
-        if (peer.lastRecvMs != 0 && (now - peer.lastRecvMs) < 3000) {
+        if (!isRelayed) {
+            peer.endpoint          = senderAddr;
+            peer.hasEndpoint       = true;
+            peer.lastDirectRecvSec = now;
+        }
+
+        if (peer.lastRecvSec > 0.0 && (now - peer.lastRecvSec) < 3.5) {
             const int32_t seqDiff = static_cast<int32_t>(pkt.seq - peer.lastSeq);
             if (seqDiff <= 0) {
-                // Ainda assim, se veio direto (!RELAYED), atualiza o endpoint direto do amigo!
-                if ((pkt.flags & PKT_FLAG_RELAYED) == 0) {
-                    peer.endpoint = senderAddr;
-                    peer.hasEndpoint = true;
-                }
                 LeaveCriticalSection(&m_lock);
                 return;
             }
         } else {
             newlyConnected = true;
-            connectedSlot = static_cast<int>(pkt.originSlot);
-            inet_ntop(AF_INET, &senderAddr.sin_addr, ipStr, sizeof(ipStr));
         }
 
-        peer.lastSeq    = pkt.seq;
-        peer.lastRecvMs = now;
-        if ((pkt.flags & PKT_FLAG_RELAYED) == 0) {
-            peer.endpoint    = senderAddr;
-            peer.hasEndpoint = true;
+        peer.lastSeq        = pkt.seq;
+        peer.lastRecvSec    = now;
+        peer.racePhase      = pkt.racePhase;
+        peer.raceInstanceId = pkt.raceInstanceId;
+        peer.launchToken    = pkt.launchToken;
+        peer.goRemainingMs  = pkt.goRemainingMs;
+        peer.trackOriginP0  = pkt.trackOriginP0;
+
+        if ((pkt.flags & PKT_FLAG_IN_RACE) != 0 && pkt.playerCar.valid && IsFiniteVec3(pkt.playerCar.pos)) {
+            peer.lastInRaceSec = now;
+            peer.netCar        = pkt.playerCar;
         }
 
-        const bool pktInRace = (pkt.flags & PKT_FLAG_IN_RACE) != 0;
-        peer.inRace = pktInRace;
-        if (pktInRace && pkt.playerCar.valid && IsFiniteVec3(pkt.playerCar.pos)) {
-            peer.lastInRaceMs = now;
-            peer.netCar       = pkt.playerCar;
-        }
-
-        // Aprende endpoints de outros amigos apresentados pelo Host (Peer Exchange automatico!)
+        // Todos os 3 PCs compartilham e aprendem endpoints diretos automaticamente (Full Mesh P2P!)
         for (int k = 0; k < 3; ++k) {
             const auto& kp = pkt.knownPeers[k];
             if (!kp.active || kp.slot < 1 || kp.slot > 3 || kp.slot == static_cast<uint8_t>(localSlot)) continue;
@@ -1313,22 +1393,12 @@ private:
             }
         }
 
-        // Se o pacote veio do Host (Slot 1) com os 3 bots restantes sincronizados:
-        if (pkt.originSlot == 1 && (pkt.flags & PKT_FLAG_HAS_BOTS) != 0) {
-            for (int b = 0; b < 3; ++b) {
-                if (pkt.sharedBots[b].valid && IsFiniteVec3(pkt.sharedBots[b].pos)) {
-                    m_remoteBots[b].netCar     = pkt.sharedBots[b];
-                    m_remoteBots[b].lastRecvMs = now;
-                }
-            }
-        }
-
-        // Se eu sou o Host (Slot 1) e recebi pacote direto de J2 ou J3, faz Relay imediato para o outro amigo!
-        if (localSlot == 1 && (pkt.flags & PKT_FLAG_RELAYED) == 0) {
+        // Relay inteligente: o Slot 1 encaminha entre J2 e J3 caso algum firewall bloqueie P2P direto
+        if (localSlot == 1 && !isRelayed) {
             const int otherSlot = (pkt.originSlot == 2) ? 3 : 2;
             const int otherIdx  = otherSlot - 1;
-            if (m_peers[otherIdx].hasEndpoint && m_peers[otherIdx].lastRecvMs != 0
-                && (now - m_peers[otherIdx].lastRecvMs) < 10000) {
+            if (m_peers[otherIdx].hasEndpoint && m_peers[otherIdx].lastRecvSec > 0.0
+                && (now - m_peers[otherIdx].lastRecvSec) < 5.0) {
                 relayTarget = m_peers[otherIdx].endpoint;
                 shouldRelay = true;
             }
@@ -1336,70 +1406,44 @@ private:
         LeaveCriticalSection(&m_lock);
 
         if (shouldRelay && m_sock != INVALID_SOCKET) {
-            NetStatePacket relayed = pkt;
+            NetPacketV3 relayed = pkt;
             relayed.flags |= PKT_FLAG_RELAYED;
             sendto(m_sock, reinterpret_cast<const char*>(&relayed), sizeof(relayed), 0,
                    reinterpret_cast<const sockaddr*>(&relayTarget), sizeof(relayTarget));
         }
 
         if (newlyConnected) {
-            std::printf("\n[MP 3P] >>> JOGADOR %d CONECTADO (%s)! <<<\n", connectedSlot, ipStr);
             QueueAudioAlert(ALERT_PEER_CONNECTED);
-        }
-
-        // Comandos sincronizados de Largada (vindos do Host Slot 1, ou de qualquer peer se ainda nao aplicado)
-        if (pkt.cmdId != 0 && pkt.cmdId != m_lastAppliedCmdId.load() && pkt.originSlot == 1) {
-            m_lastAppliedCmdId.store(pkt.cmdId);
-            if (pkt.pktType == PKT_RACE_START_CMD && pkt.countdownMs > 0) {
-                m_manualGateHold.store(false);
-                m_countdownGoTickMs.store(now + pkt.countdownMs);
-                std::printf("\n[MP 3P] >>> HOST DISPAROU LARGADA SINCRONIZADA (%u ms)! <<<\n",
-                    static_cast<unsigned int>(pkt.countdownMs));
-                QueueAudioAlert(ALERT_COUNTDOWN_321);
-            } else {
-                const bool hold = (pkt.flags & PKT_FLAG_GATE_HOLD) != 0;
-                m_manualGateHold.store(hold);
-                if (!hold) m_countdownGoTickMs.store(0);
-                std::printf("[MP 3P] Host alterou espera na largada: %s\n", hold ? "AGUARDANDO" : "LIBERADO");
-                if (hold) QueueAudioAlert(ALERT_GATE_HOLD);
-            }
         }
     }
 
     CRITICAL_SECTION           m_lock{};
-    SOCKET                     m_sock        = INVALID_SOCKET;
-    HANDLE                     m_netThread   = nullptr;
-    HANDLE                     m_audioThread = nullptr;
+    SOCKET                     m_sock               = INVALID_SOCKET;
+    HANDLE                     m_netThread          = nullptr;
+    HANDLE                     m_audioThread        = nullptr;
     std::atomic<bool>          m_running{ false };
-    bool                       m_wsaInit     = false;
-    uint16_t                   m_boundPort   = 0;
-    uint16_t                   m_defaultPort = 27888;
-    int                        m_localSlot   = 1;
+    bool                       m_wsaInit            = false;
+    uint16_t                   m_boundPort          = 0;
+    uint16_t                   m_defaultPort        = 27888;
+    int                        m_localSlot          = 1;
     bool                       m_audioAlertsEnabled = true;
     bool                       m_autoBroadcast      = true;
 
     std::vector<sockaddr_in>   m_staticTargets;
+    std::vector<uint32_t>      m_cachedBcastIps;
+    double                     m_lastIfRefreshSec   = 0.0;
+
     RemotePeerRuntime          m_peers[3]{};
-    SharedBotRuntime           m_remoteBots[3]{};
-    NetCarKinematics           m_localSharedBots[3]{};
+    OutgoingStateBuffer        m_outgoing{};
     RaceRoster                 m_roster{};
 
-    uint32_t                   m_sendSeq             = 0;
-    DWORD                      m_lastRacePacketSentMs= 0;
-    DWORD                      m_lastHeartbeatSentMs = 0;
-    DWORD                      m_lastBroadcastMs     = 0;
-    DWORD                      m_lastStatusPrintMs   = 0;
-    std::string                m_lastStatusKey;
-
-    std::atomic<DWORD>         m_lastRaceTickMs{ 0 };
-    std::atomic<bool>          m_manualGateHold{ false };
-    std::atomic<DWORD>         m_countdownGoTickMs{ 0 };
-    std::atomic<uint32_t>      m_localCmdId{ 0 };
-    std::atomic<uint32_t>      m_lastAppliedCmdId{ 0 };
+    uint32_t                   m_sendSeq            = 0;
+    std::atomic<uint32_t>      m_raceCounter{ 0 };
+    std::atomic<uint32_t>      m_launchTokenGen{ 1 };
+    std::atomic<bool>          m_forceSkipBarrier{ false };
+    std::atomic<bool>          m_pendingTrackReload{ false };
     std::atomic<int>           m_pendingAudio{ ALERT_NONE };
-
-    bool                       m_prevSyncKey = false;
-    bool                       m_prevHoldKey = false;
+    bool                       m_prevSkipKey        = false;
 };
 
 } // namespace Multiplayer

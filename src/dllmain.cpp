@@ -35,6 +35,10 @@ std::atomic<bool>              g_actorSearchDone{ false };
 float g_jumpCooldown = 0.0f;
 bool  g_prevJump     = false;
 
+inline bool IsLoggingActive() {
+    return g_consoleAllocated || (g_telemetryFile != nullptr);
+}
+
 void LogTelemetryLine(const char* line);
 
 // Estado REAL da barra Hot Wheels (Supercharge) no canto superior direito:
@@ -226,11 +230,13 @@ void HandlePhysXJumpAndSideJump(uintptr_t veh, float dt, const ModConfig& cfg) {
     __try {
         addForceFn(reinterpret_cast<void*>(actor), &impulse, 2);
         g_jumpCooldown = cfg.jumpCooldownSec;
-        char msg[160]{};
-        std::snprintf(msg, sizeof(msg),
-            "[Jump] NITRO JUMP! impulse=(%.2f,%.2f,%.2f)",
-            impulse.x, impulse.y, impulse.z);
-        LogTelemetryLine(msg);
+        if (IsLoggingActive()) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg),
+                "[Jump] NITRO JUMP! impulse=(%.2f,%.2f,%.2f)",
+                impulse.x, impulse.y, impulse.z);
+            LogTelemetryLine(msg);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         LogTelemetryLine("[Jump] Excecao capturada ao chamar NxActor::addForce!");
     }
@@ -267,7 +273,11 @@ void ApplyUnlockMemoryState(const ModConfig& cfg) {
     // 1) Flag mestre global 0x00953D70 (libera zonas, pistas, modos de menu e carro supremo)
     if (GameMemory::IsValidAddress(GameMemory::Addresses::MasterUnlockFlag)) {
         __try {
-            *reinterpret_cast<uint8_t*>(GameMemory::Addresses::MasterUnlockFlag) = cfg.unlockAllEnabled ? 1 : 0;
+            auto* flagPtr = reinterpret_cast<uint8_t*>(GameMemory::Addresses::MasterUnlockFlag);
+            const uint8_t desired = cfg.unlockAllEnabled ? 1 : 0;
+            if (*flagPtr != desired) {
+                *flagPtr = desired;
+            }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -317,7 +327,9 @@ int __cdecl Hooked_IsProfileItemUnlocked(int itemId) {
 }
 
 void LogTelemetryLine(const char* line) {
-    std::printf("%s\n", line);
+    if (g_consoleAllocated) {
+        std::printf("%s\n", line);
+    }
     if (g_telemetryFile) {
         std::fprintf(g_telemetryFile, "%s\n", line);
         std::fflush(g_telemetryFile);
@@ -325,6 +337,9 @@ void LogTelemetryLine(const char* line) {
 }
 
 void EmitTelemetrySnapshot(uintptr_t vehiclePtr) {
+    if (!IsLoggingActive()) {
+        return;
+    }
     const DWORD now = GetTickCount();
     const DWORD prev = g_lastLogTick.load();
     if (now - prev < 750) {
@@ -458,7 +473,9 @@ void __fastcall Hooked_UpdatePhysics(void* vehicleThis, void* /*edx*/) {
 
     if (isPlayerVeh) {
         g_playerVehFallback.store(veh);
-        EmitTelemetrySnapshot(veh);
+        if (IsLoggingActive()) {
+            EmitTelemetrySnapshot(veh);
+        }
         TryResolveNxActor(veh);
         HandlePhysXJumpAndSideJump(veh, dt, cfg);
         ApplyPlayerMaxStats(veh, dt, cfg);
@@ -538,24 +555,27 @@ void TuneAIParamsStruct(uintptr_t ai, const ModConfig& cfg) {
     scaleField(0x58, fearSideMult,  0.0f, 1.0f);
     scaleField(0x5C, fearSideMult,  0.0f, 1.0f);
 
-    float look0 = 0.0f, turn = 0.0f, trac = 0.0f, fearF = 0.0f, fearS = 0.0f;
-    GameMemory::SafeRead<float>(ai, 0x00, look0);
-    GameMemory::SafeRead<float>(ai, 0x20, turn);
-    GameMemory::SafeRead<float>(ai, 0x40, trac);
-    GameMemory::SafeRead<float>(ai, 0x50, fearF);
-    GameMemory::SafeRead<float>(ai, 0x58, fearS);
+    if (IsLoggingActive()) {
+        float look0 = 0.0f, turn = 0.0f, trac = 0.0f, fearF = 0.0f, fearS = 0.0f;
+        GameMemory::SafeRead<float>(ai, 0x00, look0);
+        GameMemory::SafeRead<float>(ai, 0x20, turn);
+        GameMemory::SafeRead<float>(ai, 0x40, trac);
+        GameMemory::SafeRead<float>(ai, 0x50, fearF);
+        GameMemory::SafeRead<float>(ai, 0x58, fearS);
 
-    char msg[220]{};
-    std::snprintf(msg, sizeof(msg),
-        "[AI] AIParams aprimorado @ 0x%08X | LookAhead=%.2f Turn=%.2f Trac=%.2f FearFront=%.2f FearSide=%.2f",
-        static_cast<unsigned int>(ai), look0, turn, trac, fearF, fearS);
-    LogTelemetryLine(msg);
+        char msg[220]{};
+        std::snprintf(msg, sizeof(msg),
+            "[AI] AIParams aprimorado @ 0x%08X | LookAhead=%.2f Turn=%.2f Trac=%.2f FearFront=%.2f FearSide=%.2f",
+            static_cast<unsigned int>(ai), look0, turn, trac, fearF, fearS);
+        LogTelemetryLine(msg);
+    }
 }
 
 void __fastcall Hooked_ReadAIParams(void* aiParamsThis, void* /*edx*/, void* parser) {
     if (g_origReadAIParams) {
         g_origReadAIParams(aiParamsThis, parser);
     }
+    g_multiplayer.NotifyTrackReloading();
     TuneAIParamsStruct(reinterpret_cast<uintptr_t>(aiParamsThis), g_config.Get());
 }
 
@@ -563,16 +583,12 @@ void __fastcall Hooked_ReadCatchupParams(void* catchupThis, void* /*edx*/, void*
     if (g_origReadCatchup) {
         g_origReadCatchup(catchupThis, parser);
     }
+    g_multiplayer.NotifyTrackReloading();
     const ModConfig& cfg = g_config.Get();
     if (!cfg.aiEnabled || !cfg.reduceRubberBanding) return;
 
     const uintptr_t base = reinterpret_cast<uintptr_t>(catchupThis);
     if (!GameMemory::IsValidAddress(base)) return;
-
-    float sizeVar = 0.0f, speedBack = 0.0f, speedFront = 0.0f;
-    GameMemory::SafeRead<float>(base, 0x10, sizeVar);
-    GameMemory::SafeRead<float>(base, 0x14, speedBack);
-    GameMemory::SafeRead<float>(base, 0x18, speedFront);
 
     // v1.7: mantem bots na frente SEM frear (front = 0.00) e da um leve folego
     // controlado para quem ficar para tras (back = 0.35, sem aceleracao absurda).
@@ -581,12 +597,6 @@ void __fastcall Hooked_ReadCatchupParams(void* catchupThis, void* /*edx*/, void*
     GameMemory::SafeWrite<float>(base, 0x10, zero);     // CatchupSizeVariation
     GameMemory::SafeWrite<float>(base, 0x14, mildBack); // CatchupSpeedBack
     GameMemory::SafeWrite<float>(base, 0x18, zero);     // CatchupSpeedFront
-
-    char msg[200]{};
-    std::snprintf(msg, sizeof(msg),
-        "[AI] Catchup ajustado @ 0x%08X | orig(var=%.2f back=%.2f front=%.2f) -> (0, 0.35, 0)",
-        static_cast<unsigned int>(base), sizeVar, speedBack, speedFront);
-    LogTelemetryLine(msg);
 }
 
 void __fastcall Hooked_AIUpdate(void* aiThis, void* /*edx*/, float dt) {
@@ -619,7 +629,7 @@ void OpenDebugConsole() {
         FILE* fpErr = nullptr;
         freopen_s(&fpOut, "CONOUT$", "w", stdout);
         freopen_s(&fpErr, "CONOUT$", "w", stderr);
-        SetConsoleTitleA("BeatThatMod v2.1 (Win32-x86) - Multiplayer 3P + 781 Flames Unlock + MaxStats");
+        SetConsoleTitleA("BeatThatMod v3.0 (Win32-x86) - Zero-Lag Async MP 3P + Auto-Sync Start + 781 Flames");
     }
 }
 
@@ -746,23 +756,24 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
     g_config.SetPath(dllDir + "BeatThatMod.ini");
     g_config.Load();
 
-    const std::string logPath = dllDir + "BeatThatMod_telemetry.log";
-    g_telemetryFile = _fsopen(logPath.c_str(), "w", _SH_DENYNO);
-    if (g_telemetryFile) {
-        std::fprintf(g_telemetryFile, "=== BeatThatMod v0.3 Telemetry Log (shared read enabled) ===\n");
-        std::fflush(g_telemetryFile);
+    if (g_config.Get().enableTelemetryLog) {
+        const std::string logPath = dllDir + "BeatThatMod_telemetry.log";
+        g_telemetryFile = _fsopen(logPath.c_str(), "w", _SH_DENYNO);
+        if (g_telemetryFile) {
+            std::fprintf(g_telemetryFile, "=== BeatThatMod v3.0 Telemetry Log ===\n");
+            std::fflush(g_telemetryFile);
+        }
     }
 
     if (g_config.Get().enableDebugConsole) {
         OpenDebugConsole();
+        std::printf("============================================================\n");
+        std::printf("  BeatThatMod v3.0 (Win32-x86) - ZERO-LAG MP 3P + AUTO-START\n");
+        std::printf("  781 RODAS DE FOGO | LARGADA AUTOMATICA | F10=Max | TAB=Pular\n");
+        std::printf("============================================================\n");
+        g_config.PrintSummary();
     }
 
-    std::printf("============================================================\n");
-    std::printf("  BeatThatMod v2.1 (Win32-x86) - MP 3P + 781 RODAS DE FOGO!\n");
-    std::printf("  TODOS OS CARROS E PISTAS LIBERADOS | F5=Largada 3P | F10=Max\n");
-    std::printf("============================================================\n");
-
-    g_config.PrintSummary();
     g_maxStatsActive.store(g_config.Get().maxStatsEnabled);
     GameMemory::ResolveAddresses();
     InstallHooksIfReady();
@@ -776,10 +787,17 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
 
         const bool reloadDown = (cfg.reloadKey > 0) && ((GetAsyncKeyState(cfg.reloadKey) & 0x8000) != 0);
         if (reloadDown && !prevReloadDown) {
-            std::printf("\n[Config] Recarregando BeatThatMod.ini...\n");
             g_config.Load();
+            if (g_config.Get().enableDebugConsole && !g_consoleAllocated) {
+                OpenDebugConsole();
+            } else if (!g_config.Get().enableDebugConsole && g_consoleAllocated) {
+                CloseDebugConsole();
+            }
             g_maxStatsActive.store(g_config.Get().maxStatsEnabled);
-            g_config.PrintSummary();
+            if (g_consoleAllocated) {
+                std::printf("\n[Config] BeatThatMod.ini recarregado!\n");
+                g_config.PrintSummary();
+            }
             ApplyUnlockMemoryState(g_config.Get());
             g_multiplayer.StartOrReconfigure(g_config.Get());
         }
@@ -789,7 +807,9 @@ DWORD WINAPI ModMainThread(LPVOID /*lpParam*/) {
         if (maxKeyDown && !g_prevMaxStatsKey) {
             const bool next = !g_maxStatsActive.load();
             g_maxStatsActive.store(next);
-            std::printf("[MaxStats] %s!\n", next ? "ATIVADO (Velocidade/Aceleracao/Grip no maximo)" : "DESATIVADO");
+            if (g_consoleAllocated) {
+                std::printf("[MaxStats] %s!\n", next ? "ATIVADO" : "DESATIVADO");
+            }
         }
         g_prevMaxStatsKey = maxKeyDown;
 
